@@ -136,6 +136,59 @@ namespace Lawdamassy.PackageCheck
             return Clicked(r);
         }
 
+        static readonly int HoldHash = "LawPackageCheckHold".GetHashCode();
+        static readonly System.Diagnostics.Stopwatch holdClock = new System.Diagnostics.Stopwatch();
+
+        /// 長押しをやめた扱いにする（画面を開いた直後や、ほかのウィンドウに移ったとき）。
+        public static void CancelHold()
+        {
+            holdClock.Reset();
+        }
+
+        /// 長押しのボタン。押している間だけ色が左から伸び、seconds 秒たったら true を返す。
+        /// 途中で離すか、ボタンの外へ出ると、最初からになる。押している間は holding が true（描き直しを続けるために使う）。
+        public static bool Hold(Rect r, string label, string holdingLabel, float seconds, Color tone, out bool holding)
+        {
+            int id = GUIUtility.GetControlID(HoldHash, FocusType.Passive);
+            var e = Event.current;
+            bool inside = r.Contains(e.mousePosition);
+            switch (e.GetTypeForControl(id))
+            {
+                case EventType.MouseDown:
+                    if (e.button != 0 || !inside) break;
+                    GUIUtility.hotControl = id;
+                    GUIUtility.keyboardControl = 0;
+                    holdClock.Reset();
+                    holdClock.Start();
+                    e.Use();
+                    break;
+                case EventType.MouseDrag:
+                    if (GUIUtility.hotControl != id) break;
+                    // ボタンの外へ出たら最初から。戻ってきたら数え直す
+                    if (!inside) holdClock.Reset();
+                    else if (!holdClock.IsRunning) holdClock.Start();
+                    e.Use();
+                    break;
+                case EventType.MouseUp:
+                    if (GUIUtility.hotControl != id) break;
+                    GUIUtility.hotControl = 0;
+                    holdClock.Reset();
+                    e.Use();
+                    break;
+            }
+            holding = GUIUtility.hotControl == id && holdClock.IsRunning;
+            float t = holding ? Mathf.Clamp01((float)holdClock.Elapsed.TotalSeconds / Mathf.Max(0.1f, seconds)) : 0f;
+            Rounded(r, Fade(Ink, inside || holding ? 0.12f : 0.07f), 6f);
+            if (t > 0f) Rounded(new Rect(r.x, r.y, Mathf.Max(12f, r.width * t), r.height), Fade(tone, 0.40f), 6f);
+            if (holding) Frame(r, tone, 6f, 1f);
+            Text(r, holding ? holdingLabel : label, ButtonText, Ink);
+            if (inside) EditorGUIUtility.AddCursorRect(r, MouseCursor.Link);
+            if (!holding || t < 1f) return false;
+            GUIUtility.hotControl = 0;
+            holdClock.Reset();
+            return true;
+        }
+
         static readonly int ScrollHash = "LawPackageCheckScroll".GetHashCode();
         static float grab;
 

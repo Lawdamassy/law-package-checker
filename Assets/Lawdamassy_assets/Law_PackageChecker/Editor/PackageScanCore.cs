@@ -10,7 +10,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Globalization;
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -42,6 +44,13 @@ namespace Lawdamassy.PackageScan
 
         internal Dictionary<string, List<string>> TagFiles = new Dictionary<string, List<string>>();
         internal HashSet<string> HostSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // コンパイルの設定ファイル（.rsp）が「スクリプトとして読み込め」「プログラムとして読み込め」と指定している名前（小文字、* と ? が使える）
+        internal List<string> RspSources = new List<string>();
+        internal List<string> RspBinaries = new List<string>();
+        internal HashSet<string> RspSeen = new HashSet<string>(StringComparer.Ordinal);
+        internal bool RspAll;      // 別の設定ファイルを読み込む指定があり、どのファイルが対象かを追い切れない
+        internal bool RspSkipped;
 
         public bool HasCode { get { return ScriptCount + DllCount + ExecutableCount > 0; } }
 
@@ -80,6 +89,8 @@ namespace Lawdamassy.PackageScan
         const int MaxDepth = 4;
         const int MaxPerRule = 4;
         const int HeadBytes = 4096;
+        const long MaxRspBytes = 1L * 1024 * 1024;
+        const int GzipTail = 1 << 16;
 
         static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(3);
 
@@ -104,6 +115,19 @@ namespace Lawdamassy.PackageScan
         /// <summary>決まりのファイル（PackageScanRules.txt）の場所。検査の前に入れておく。</summary>
         public static string RulesFile;
 
+        /// <summary>
+        /// 決まりのファイルの指紋（RulesFingerprint の値）。入れておくと、中身が違うときは検査をせずに理由を返す
+        /// （決まりを差し替えられたまま「問題なし」と出さないため）。null なら照合しない。
+        /// </summary>
+        public static string RulesHash;
+
+        /// <summary>
+        /// この検査自身が入っている場所（Unity 上のフォルダ。例: Assets/…/Editor）と、そのファイルの GUID。
+        /// 入れておくと、そこを置き換えるパッケージを指摘する。null なら調べない。
+        /// </summary>
+        public static string[] OwnPaths;
+        public static string[] OwnGuids;
+
         // スクリプト（.cs）に当てる決まり。コメントは取り除かずに調べる
         // （コメント除去を逆手に取ってコードを隠されないようにするため）。
         // Hints: この中のどれか（小文字）が本文に無ければ、その決まりは調べない（高速化のため）。
@@ -117,6 +141,7 @@ namespace Lawdamassy.PackageScan
         static string _rulesFrom;
         static DateTime _rulesStamp;
         static string _rulesError;
+        static string _rulesHash;
 
         // 検査コードが名前で参照している印。決まりのファイルに無ければ、読み込みを失敗にする
         // （一部が欠けた決まりで「問題なし」と出さないため）。
@@ -142,8 +167,16 @@ namespace Lawdamassy.PackageScan
                     return "検査の決まりのファイルが見つかりません: " + file;
                 }
                 DateTime stamp = File.GetLastWriteTimeUtc(file);
-                if (_rulesFrom == file && _rulesStamp == stamp && (Rules != null || _rulesError != null)) return _rulesError;
-                string error = LoadRules(File.ReadAllText(file, Encoding.UTF8));
+                if (_rulesFrom == file && _rulesStamp == stamp && _rulesHash == RulesHash && (Rules != null || _rulesError != null)) return _rulesError;
+                _rulesHash = RulesHash;
+                string text = File.ReadAllText(file, Encoding.UTF8);
+                string error;
+                if (!string.IsNullOrEmpty(RulesHash) && !string.Equals(RulesFingerprint(text), RulesHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    Rules = null;
+                    error = "検査の決まり（PackageScanRules.txt）が、配布されたときの内容と違います。Law Package Checker を入れ直してください";
+                }
+                else error = LoadRules(text);
                 _rulesFrom = file;
                 _rulesStamp = stamp;
                 _rulesError = error;
@@ -154,6 +187,18 @@ namespace Lawdamassy.PackageScan
                 Rules = null;
                 _rulesFrom = null;
                 return "検査の決まりを読み込めませんでした: " + e.Message;
+            }
+        }
+
+        /// <summary>決まりのファイルの中身の指紋（SHA-256）。改行コードと先頭の BOM の違いは無視する。</summary>
+        public static string RulesFingerprint(string text)
+        {
+            string t = (text ?? "").Replace("\r", "").TrimStart((char)0xFEFF);
+            using (SHA256 sha = SHA256.Create())
+            {
+                StringBuilder sb = new StringBuilder(64);
+                foreach (byte b in sha.ComputeHash(Encoding.UTF8.GetBytes(t))) sb.Append(b.ToString("x2"));
+                return sb.ToString();
             }
         }
 
@@ -303,6 +348,7 @@ namespace Lawdamassy.PackageScan
         static readonly Regex Sensitive = new Regex(@"system\.|unityeditor\.|directory|\bfile|delete|remove|process|drive|\bcmd\b|powershell|assembly|\.exe|\.dll|https?:|registry|kernel32|shell32|invoke", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase, RegexTimeout);
 
         static readonly Regex UEscape = new Regex(@"(?<!\\)((?:\\\\)*)\\u([0-9A-Fa-f]{4})", RegexOptions.CultureInvariant, RegexTimeout);
+        static readonly Regex U8Escape = new Regex(@"(?<!\\)((?:\\\\)*)\\U([0-9A-Fa-f]{8})", RegexOptions.CultureInvariant, RegexTimeout);
         static readonly Regex XEscape = new Regex(@"(?<!\\)((?:\\\\)*)\\x([0-9A-Fa-f]{2,4})", RegexOptions.CultureInvariant, RegexTimeout);
         static readonly Regex Concat = new Regex(@"""\s*\+\s*[@$]{0,2}""", RegexOptions.CultureInvariant, RegexTimeout);
         static readonly Regex UrlHost = new Regex(@"https?://([A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+)", RegexOptions.CultureInvariant, RegexTimeout);
@@ -327,6 +373,7 @@ namespace Lawdamassy.PackageScan
             {
                 if (Directory.Exists(path))
                 {
+                    CollectRsp(r, path, path, 0);
                     ScanDirectory(r, path, path);
                 }
                 else if (File.Exists(path))
@@ -360,6 +407,21 @@ namespace Lawdamassy.PackageScan
             if (bad != null) { r.Error = bad; return r; }
             try
             {
+                List<string> all = new List<string>();
+                foreach (KeyValuePair<string, string> kv in items)
+                    if (!string.IsNullOrEmpty(kv.Value)) all.Add(kv.Value);
+                Warm(all);
+                // コンパイルの設定ファイルを先に読む（どのファイルがスクリプトとして読み込まれるかを、ほかのファイルを調べる前に知るため）
+                foreach (KeyValuePair<string, string> kv in items)
+                {
+                    string p = (kv.Key ?? "").Replace('\\', '/');
+                    if (NormExt(p) != ".rsp" || string.IsNullOrEmpty(kv.Value)) continue;
+                    try
+                    {
+                        if (File.Exists(kv.Value)) ReadRsp(r, p, File.ReadAllBytes(kv.Value));
+                    }
+                    catch (Exception) { }
+                }
                 foreach (KeyValuePair<string, string> kv in items)
                 {
                     string p = (kv.Key ?? "").Replace('\\', '/');
@@ -373,7 +435,10 @@ namespace Lawdamassy.PackageScan
                     }
                     catch (Exception e)
                     {
-                        r.Add(Severity.Caution, "unreadable", p, 0, "読めませんでした（" + e.Message + "）", null);
+                        // コードのファイルを読めなかったときは、判定できていない（インポートのときは聞く）
+                        string ext = NormExt(p);
+                        bool code = ext == ".cs" || ext == ".dll" || ext == ".rsp";
+                        r.Add(code ? Severity.Warning : Severity.Caution, code ? "unreadable-code" : "unreadable", p, 0, "読めませんでした（" + e.Message + "）", null);
                     }
                 }
             }
@@ -383,6 +448,28 @@ namespace Lawdamassy.PackageScan
             }
             Finish(r);
             return r;
+        }
+
+        // 展開されたばかりのファイルは、初めて開くときに、ウイルス対策ソフトの確認で1個ずつ待たされる（1個あたり数ミリ秒）。
+        // 先に、同時にいくつか並べて開いておくと、その待ちがまとめて済む。読むのは先頭の1バイトだけで、検査の内容は変わらない。
+        // ここで開けなかったファイルは、あとの本番の読み取りで「読めませんでした」になる。
+        static void Warm(List<string> files)
+        {
+            if (files.Count < 8) return;
+            try
+            {
+                System.Threading.Tasks.ParallelOptions o = new System.Threading.Tasks.ParallelOptions();
+                o.MaxDegreeOfParallelism = Math.Max(2, Math.Min(16, Environment.ProcessorCount));
+                System.Threading.Tasks.Parallel.ForEach(files, o, delegate(string f)
+                {
+                    try
+                    {
+                        using (FileStream s = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1)) s.ReadByte();
+                    }
+                    catch (Exception) { }
+                });
+            }
+            catch (Exception) { }
         }
 
         static void ScanDirectory(ScanReport r, string root, string dir)
@@ -426,6 +513,33 @@ namespace Lawdamassy.PackageScan
             }
         }
 
+        // フォルダの中のコンパイルの設定ファイルを、先に全部読む。
+        static void CollectRsp(ScanReport r, string root, string dir, int depth)
+        {
+            if (depth > 32) return;
+            try
+            {
+                foreach (string f in Directory.GetFiles(dir, "*.rsp"))
+                {
+                    try
+                    {
+                        if (new FileInfo(f).Length <= MaxRspBytes) ReadRsp(r, Rel(root, f), File.ReadAllBytes(f));
+                    }
+                    catch (Exception) { }
+                }
+                foreach (string d in Directory.GetDirectories(dir))
+                {
+                    try
+                    {
+                        if ((File.GetAttributes(d) & FileAttributes.ReparsePoint) != 0) continue;
+                    }
+                    catch (Exception) { continue; }
+                    CollectRsp(r, root, d, depth + 1);
+                }
+            }
+            catch (Exception) { }
+        }
+
         static string Rel(string root, string full)
         {
             string a = root.TrimEnd('\\', '/');
@@ -454,7 +568,7 @@ namespace Lawdamassy.PackageScan
                 {
                     if (ext == ".unitypackage")
                     {
-                        ScanUnityPackage(r, display, open);
+                        ScanUnityPackage(r, display, open, size);
                     }
                     else if (seekable)
                     {
@@ -513,6 +627,17 @@ namespace Lawdamassy.PackageScan
                 foreach (ZipArchiveEntry e in zip.Entries)
                 {
                     string name = e.FullName.Replace('\\', '/');
+                    if (NormExt(name) != ".rsp" || e.Length > MaxRspBytes) continue;
+                    try
+                    {
+                        bool t;
+                        using (Stream es = e.Open()) ReadRsp(r, display.Length == 0 ? name : display + " > " + name, ReadUpTo(es, MaxRspBytes, out t));
+                    }
+                    catch (Exception) { }
+                }
+                foreach (ZipArchiveEntry e in zip.Entries)
+                {
+                    string name = e.FullName.Replace('\\', '/');
                     if (name.EndsWith("/")) continue;
                     string shown = display.Length == 0 ? name : display + " > " + name;
                     ZipArchiveEntry entry = e;
@@ -533,48 +658,138 @@ namespace Lawdamassy.PackageScan
         // unitypackage（gzip された tar。中は <GUID>/asset, <GUID>/pathname, ...）
         // =====================================================================
 
-        static void ScanUnityPackage(ScanReport r, string display, Func<Stream> open)
+        static void ScanUnityPackage(ScanReport r, string display, Func<Stream> open, long rawSize)
         {
-            // 1周目: GUID ごとの行き先（pathname）を集める
+            string prefix = display.Length == 0 ? "" : display + " > ";
+            string whole = display.Length == 0 ? "(パッケージ全体)" : display;
+
+            // 1周目: GUID ごとの行き先（pathname）と、箱の中のリンクを集める
             Dictionary<string, List<string>> paths = new Dictionary<string, List<string>>();
+            List<string> cutPaths = new List<string>();
+            List<KeyValuePair<string, string>> links = new List<KeyValuePair<string, string>>();
+            bool more;
             using (Stream raw = open())
-            using (GZipStream gz = new GZipStream(raw, CompressionMode.Decompress))
-            using (BufferedStream bs = new BufferedStream(gz, 1 << 16))
             {
-                ReadTar(bs, delegate(string name, long size, SubStream body)
+                MeterStream meter = new MeterStream(raw, rawSize);
+                using (GZipStream gz = new GZipStream(meter, CompressionMode.Decompress, true))
+                using (BufferedStream bs = new BufferedStream(gz, 1 << 16))
                 {
-                    string guid, rest;
-                    if (!SplitEntry(name, out guid, out rest)) return;
-                    if (rest != "pathname") return;
-                    bool truncated;
-                    byte[] data = ReadUpTo(body, 64 * 1024, out truncated);
-                    string text = Encoding.UTF8.GetString(data);
-                    int nl = text.IndexOf('\n');
-                    if (nl >= 0) text = text.Substring(0, nl);
-                    text = text.TrimEnd('\r').Replace('\\', '/');
-                    List<string> list;
-                    if (!paths.TryGetValue(guid, out list)) { list = new List<string>(); paths[guid] = list; }
-                    if (!list.Contains(text)) list.Add(text);
-                });
+                    ReadTar(bs, delegate(string name, long size, SubStream body)
+                    {
+                        string guid, rest;
+                        if (!SplitEntry(name, out guid, out rest)) return;
+                        if (rest != "pathname") return;
+                        bool truncated;
+                        byte[] data = ReadUpTo(body, 64 * 1024, out truncated);
+                        string text = Encoding.UTF8.GetString(data);
+                        int nl = text.IndexOf('\n');
+                        if (nl >= 0) text = text.Substring(0, nl);
+                        // 0 のバイトがあると、Unity はそこで名前を切る。見えている拡張子ではなく、切ったあとの名前で調べる
+                        int zero = text.IndexOf('\0');
+                        if (zero >= 0) text = text.Substring(0, zero);
+                        text = text.TrimEnd('\r').Replace('\\', '/');
+                        if (zero >= 0 && !cutPaths.Contains(text)) cutPaths.Add(text);
+                        List<string> list;
+                        if (!paths.TryGetValue(guid, out list)) { list = new List<string>(); paths[guid] = list; }
+                        if (!list.Contains(text)) list.Add(text);
+                    }, delegate(string name, string target)
+                    {
+                        if (links.Count < 4096) links.Add(new KeyValuePair<string, string>(name, target));
+                    });
+                    try
+                    {
+                        byte[] sink = new byte[1 << 16];
+                        while (bs.Read(sink, 0, sink.Length) > 0) { }
+                    }
+                    catch (Exception) { }
+                }
+                more = meter.HasMore();
+            }
+            // 圧縮（gzip）をいくつもつないだ箱を、Unity は続けて読む。この検査が読めるのは最初の1つだけなので、黙って通さない
+            if (more && r.Error == null)
+                r.Error = "圧縮されたデータの後ろに、この検査では読めない続きがあります" + (display.Length == 0 ? "" : "（" + display + "）") + "。Unity はそこも読み込むことがあります";
+
+            foreach (string p in cutPaths)
+                r.Add(Severity.Danger, "name-disguise", prefix + p, 0, "行き先の名前の途中に 0 のバイトが入っています（名前がそこで切れて、見えている拡張子と実際の拡張子が変わります）", null);
+
+            // 箱の中のリンク（ほかの項目の中身を指す項目）。中身は、リンクしている側の行き先でも調べる
+            Dictionary<string, List<string>> linked = null;
+            if (links.Count > 0)
+            {
+                r.Add(Severity.Warning, "tar-link", whole, 0, "箱の中に、ほかの項目の中身を指すリンクが " + links.Count + " 個入っています（Unity が書き出すパッケージには無い作りです）", null);
+                bool lost = false;
+                Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (KeyValuePair<string, string> kv in links)
+                {
+                    string g, rest, tg, trest;
+                    if (!SplitEntry(kv.Key, out g, out rest)) continue;
+                    // リンク先は、箱の先頭からの名前のことも、リンクのある場所からの名前のこともある
+                    if (!SplitEntry(kv.Value, out tg, out trest) && !SplitEntry(g + "/" + kv.Value, out tg, out trest)) { lost = true; continue; }
+                    map[g + "/" + rest] = tg + "/" + trest;
+                }
+                linked = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+                foreach (KeyValuePair<string, string> kv in map)
+                {
+                    string to = kv.Value;
+                    for (int hop = 0; hop < 8 && map.ContainsKey(to); hop++) to = map[to];
+                    if (map.ContainsKey(to)) { lost = true; continue; }
+                    int cut = kv.Key.IndexOf('/');
+                    string g = kv.Key.Substring(0, cut);
+                    string rest = kv.Key.Substring(cut + 1);
+                    if (rest == "asset")
+                    {
+                        List<string> owners;
+                        if (!linked.TryGetValue(to, out owners)) { owners = new List<string>(); linked[to] = owners; }
+                        if (!owners.Contains(g)) owners.Add(g);
+                    }
+                    else if (rest == "pathname")
+                    {
+                        List<string> src;
+                        if (!to.EndsWith("/pathname", StringComparison.Ordinal) || !paths.TryGetValue(to.Substring(0, to.IndexOf('/')), out src)) { lost = true; continue; }
+                        List<string> list;
+                        if (!paths.TryGetValue(g, out list)) { list = new List<string>(); paths[g] = list; }
+                        foreach (string p in src) if (!list.Contains(p)) list.Add(p);
+                    }
+                }
+                if (lost && r.Error == null) r.Error = "箱の中のリンクを追い切れませんでした" + (display.Length == 0 ? "" : "（" + display + "）");
             }
 
-            string prefix = display.Length == 0 ? "" : display + " > ";
-
+            bool anyRsp = false;
             foreach (KeyValuePair<string, List<string>> kv in paths)
             {
-                foreach (string p in kv.Value) CheckName(r, prefix + p, p, true, false);
+                foreach (string p in kv.Value)
+                {
+                    CheckName(r, prefix + p, p, true, false);
+                    if (NormExt(p) == ".rsp") anyRsp = true;
+                }
+                if (kv.Value.Count > 0 && OwnGuids != null && Array.IndexOf(OwnGuids, kv.Key) >= 0) AddSelf(r, prefix + kv.Value[0]);
                 if (kv.Value.Count > 1)
                     r.Add(Severity.Warning, "conflicting-path", prefix + kv.Value[0], 0,
                           "同じ GUID に行き先が複数書かれています（検査をごまかす細工の可能性）: " + string.Join(" / ", kv.Value.ToArray()), null);
             }
 
+            // コンパイルの設定ファイルがあれば、先に読む（どのファイルがスクリプトとして読み込まれるかを知るため）
+            if (anyRsp)
+            {
+                EachEntry(open, delegate(string name, long size, SubStream body)
+                {
+                    string guid, rest;
+                    List<string> list;
+                    if (!SplitEntry(name, out guid, out rest) || rest != "asset" || !paths.TryGetValue(guid, out list)) return;
+                    foreach (string p in list)
+                    {
+                        if (NormExt(p) != ".rsp") continue;
+                        bool truncated;
+                        ReadRsp(r, prefix + p, ReadUpTo(body, MaxRspBytes, out truncated));
+                        break;
+                    }
+                });
+            }
+
             // 2周目: 中身（asset）を調べる
             int offSpec = 0;
-            using (Stream raw = open())
-            using (GZipStream gz = new GZipStream(raw, CompressionMode.Decompress))
-            using (BufferedStream bs = new BufferedStream(gz, 1 << 16))
             {
-                ReadTar(bs, delegate(string name, long size, SubStream body)
+                EachEntry(open, delegate(string name, long size, SubStream body)
                 {
                     string guid, rest;
                     if (!SplitEntry(name, out guid, out rest))
@@ -583,14 +798,28 @@ namespace Lawdamassy.PackageScan
                         ScanLeaf(r, prefix + "(規格外) " + name, name, size, body);
                         return;
                     }
-                    if (rest != "asset") return;
 
-                    List<string> list;
-                    if (!paths.TryGetValue(guid, out list) || list.Count == 0)
+                    List<string> list = new List<string>();
+                    if (rest == "asset")
                     {
-                        list = new List<string>();
-                        list.Add("(行き先なし)/" + guid);
+                        List<string> own;
+                        if (paths.TryGetValue(guid, out own)) list.AddRange(own);
+                        if (list.Count == 0) list.Add("(行き先なし)/" + guid);
                     }
+                    List<string> owners;
+                    if (linked != null && linked.TryGetValue(guid + "/" + rest, out owners))
+                    {
+                        foreach (string o in owners)
+                        {
+                            List<string> theirs;
+                            if (paths.TryGetValue(o, out theirs))
+                            {
+                                foreach (string p in theirs) if (!list.Contains(p)) list.Add(p);
+                            }
+                            else list.Add("(行き先なし)/" + o);
+                        }
+                    }
+                    if (list.Count == 0) return;
 
                     if (list.Count == 1)
                     {
@@ -622,21 +851,107 @@ namespace Lawdamassy.PackageScan
             }
 
             if (offSpec > 0)
-                r.Add(Severity.Caution, "off-spec", display.Length == 0 ? "(パッケージ全体)" : display, 0,
+                r.Add(Severity.Caution, "off-spec", whole, 0,
                       "unitypackage の決まりに合わないファイルが " + offSpec + " 個入っています", null);
         }
 
+        static void EachEntry(Func<Stream> open, Action<string, long, SubStream> onFile)
+        {
+            using (Stream raw = open())
+            using (GZipStream gz = new GZipStream(raw, CompressionMode.Decompress))
+            using (BufferedStream bs = new BufferedStream(gz, 1 << 16))
+            {
+                ReadTar(bs, onFile, null);
+            }
+        }
+
+        // 箱の中の名前を「GUID / 役割」に分ける。Unity は箱をいったんフォルダに展開してから読むので、
+        // Windows のフォルダと同じ見方にそろえる（大文字と小文字を区別しない、// や ./ を無視する、末尾の「.」と空白を落とす）。
         static bool SplitEntry(string name, out string guid, out string rest)
         {
             guid = null; rest = null;
-            string n = name.Replace('\\', '/');
-            while (n.StartsWith("./")) n = n.Substring(2);
-            int slash = n.IndexOf('/');
-            if (slash <= 0 || slash == n.Length - 1) return false;
-            guid = n.Substring(0, slash);
-            rest = n.Substring(slash + 1);
-            if (rest.IndexOf('/') >= 0) return false;
+            List<string> segs = new List<string>();
+            foreach (string raw in name.Replace('\\', '/').Split('/'))
+            {
+                if (raw.Length == 0 || raw == ".") continue;
+                if (raw == "..")
+                {
+                    if (segs.Count == 0) return false;
+                    segs.RemoveAt(segs.Count - 1);
+                    continue;
+                }
+                string s = raw.TrimEnd(' ', '.');
+                if (s.Length == 0) continue;
+                segs.Add(s.ToLowerInvariant());
+            }
+            if (segs.Count != 2) return false;
+            guid = segs[0];
+            rest = segs[1];
             return true;
+        }
+
+        // 圧縮されたデータの読み口。どこまで読んだかを数える。終わりの近くでは1バイトずつ渡すので、
+        // 圧縮の終わりの位置が正確に分かる（まとめて渡すと、展開する側が先の分まで抱えてしまい、続きがあるかを見分けられない）。
+        sealed class MeterStream : Stream
+        {
+            readonly Stream _inner;
+            readonly long _total;
+            long _pos;
+            bool _single;
+            public MeterStream(Stream inner, long total)
+            {
+                _inner = inner;
+                long t = total;
+                try
+                {
+                    if (inner.CanSeek) t = inner.Length - inner.Position;
+                }
+                catch (Exception) { }
+                _total = t;
+            }
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                if (count <= 0) return 0;
+                long left = _total - _pos;
+                if (left <= GzipTail) { count = 1; _single = true; }
+                else
+                {
+                    if (count > left - GzipTail) count = (int)(left - GzipTail);
+                    _single = false;
+                }
+                int n = _inner.Read(buffer, offset, count);
+                if (n > 0) _pos += n;
+                return n;
+            }
+            /// 圧縮の終わりより後ろに、0 以外のデータが残っているか。
+            public bool HasMore()
+            {
+                if (!_single) return _total - _pos > 8;
+                byte[] buf = new byte[4096];
+                long seen = 0;
+                bool nonZero = false;
+                try
+                {
+                    while (seen < (1 << 20))
+                    {
+                        int n = _inner.Read(buf, 0, buf.Length);
+                        if (n <= 0) break;
+                        for (int i = 0; i < n; i++) if (buf[i] != 0) nonZero = true;
+                        seen += n;
+                    }
+                }
+                catch (Exception) { }
+                return nonZero && seen > 8;
+            }
+            public override bool CanRead { get { return true; } }
+            public override bool CanSeek { get { return false; } }
+            public override bool CanWrite { get { return false; } }
+            public override long Length { get { throw new NotSupportedException(); } }
+            public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+            public override void SetLength(long value) { throw new NotSupportedException(); }
+            public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
         }
 
         // ---- tar ----
@@ -671,17 +986,22 @@ namespace Lawdamassy.PackageScan
             public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
         }
 
-        static void ReadTar(Stream s, Action<string, long, SubStream> onFile)
+        static void ReadTar(Stream s, Action<string, long, SubStream> onFile, Action<string, string> onLink)
         {
             byte[] hdr = new byte[512];
             byte[] pad = new byte[512];
             string longName = null;
+            string longLink = null;
+            bool ended = false;
             while (true)
             {
                 if (!ReadExact(s, hdr, 512)) break;
                 bool zero = true;
                 for (int i = 0; i < 512; i++) if (hdr[i] != 0) { zero = false; break; }
-                if (zero) break;
+                // 空のブロックは「ここで終わり」の印。ただ、その後ろに項目が続いていれば読む（後ろに隠されたものを見落とさないため）。
+                // 後ろに続くのがただのごみかどうかは、見出しのチェックサムで見分ける。
+                if (zero) { ended = true; continue; }
+                if (ended && !TarSumOk(hdr)) break;
 
                 string name = TarString(hdr, 0, 100);
                 long size = TarNumber(hdr, 124, 12);
@@ -700,6 +1020,11 @@ namespace Lawdamassy.PackageScan
                     bool t;
                     longName = Encoding.UTF8.GetString(ReadUpTo(body, 64 * 1024, out t)).TrimEnd('\0', '\n');
                 }
+                else if (type == 'K')
+                {
+                    bool t;
+                    longLink = Encoding.UTF8.GetString(ReadUpTo(body, 64 * 1024, out t)).TrimEnd('\0', '\n');
+                }
                 else if (type == 'x')
                 {
                     bool t;
@@ -710,6 +1035,7 @@ namespace Lawdamassy.PackageScan
                         if (sp < 0) continue;
                         string kvp = rec.Substring(sp + 1);
                         if (kvp.StartsWith("path=")) longName = kvp.Substring(5);
+                        else if (kvp.StartsWith("linkpath=")) longLink = kvp.Substring(9);
                     }
                 }
                 else if (type == 'g')
@@ -719,12 +1045,36 @@ namespace Lawdamassy.PackageScan
                 else
                 {
                     if (longName != null) { name = longName; longName = null; }
-                    if (type == '0' || type == '\0' || type == '7') onFile(name, size, body);
+                    string link = longLink != null ? longLink : TarString(hdr, 157, 100);
+                    longLink = null;
+                    if (type == '1' || type == '2')
+                    {
+                        // リンク（ほかの項目の中身を指す）。Unity は、リンク先の中身をこの名前のファイルとして読み込む
+                        if (onLink != null) onLink(name, link);
+                    }
+                    else if (type != '5')
+                    {
+                        // 決まっていない種別の印が付いていても、Unity はふつうのファイルとして読み込むので、同じように読む
+                        onFile(name, size, body);
+                    }
                 }
                 body.Drain();
                 int rem = (int)(size % 512);
                 if (rem != 0 && !ReadExact(s, pad, 512 - rem)) break;
             }
+        }
+
+        static bool TarSumOk(byte[] h)
+        {
+            long want = TarNumber(h, 148, 8);
+            long plain = 0, signed = 0;
+            for (int i = 0; i < 512; i++)
+            {
+                int b = i >= 148 && i < 156 ? 0x20 : h[i];
+                plain += b;
+                signed += (sbyte)b;
+            }
+            return want == plain || want == signed;
         }
 
         static bool ReadExact(Stream s, byte[] buf, int count)
@@ -832,6 +1182,19 @@ namespace Lawdamassy.PackageScan
 
             if (unityPath)
             {
+                string canon = CanonPath(path);
+                // プロジェクトが使うパッケージの一覧。置き換えると、そこに書かれたパッケージを Unity が自動で取りに行く
+                if (canon == "packages/manifest.json" || canon == "packages/packages-lock.json" || canon == "packages/vpm-manifest.json")
+                    r.Add(Severity.Warning, "project-config", shown, 0, "プロジェクトが使うパッケージの一覧を置き換える行き先です。入れると、一覧に書かれたパッケージを Unity が自動で取りに行きます", null);
+                if (OwnPaths != null)
+                {
+                    foreach (string own in OwnPaths)
+                    {
+                        string o = CanonPath(own ?? "");
+                        if (o.Length > 0 && (canon == o || canon.StartsWith(o + "/", StringComparison.Ordinal))) { AddSelf(r, shown); break; }
+                    }
+                }
+
                 bool rooted = path.StartsWith("/") || path.IndexOf(':') >= 0;
                 if (dotdot || rooted)
                     r.Add(Severity.Danger, "path-escape", shown, 0, "プロジェクトの外に書き込もうとする行き先です", null);
@@ -844,6 +1207,149 @@ namespace Lawdamassy.PackageScan
             {
                 r.Add(Severity.Danger, "path-escape", shown, 0, "展開先の外に書き込もうとする名前です", null);
             }
+        }
+
+        // 行き先を、Windows のフォルダと同じ見方にそろえる（小文字、/ 区切り、. や .. や // を片付ける、末尾の「.」と空白を落とす）。
+        static string CanonPath(string path)
+        {
+            List<string> segs = new List<string>();
+            foreach (string raw in path.Replace('\\', '/').Split('/'))
+            {
+                if (raw.Length == 0 || raw == ".") continue;
+                if (raw == "..")
+                {
+                    if (segs.Count > 0) segs.RemoveAt(segs.Count - 1);
+                    continue;
+                }
+                string s = raw.TrimEnd(' ', '.');
+                if (s.Length > 0) segs.Add(s.ToLowerInvariant());
+            }
+            return string.Join("/", segs.ToArray());
+        }
+
+        /// <summary>「この検査自身のファイルを置き換える行き先」の指摘を足す（同じ行き先には1回だけ）。</summary>
+        public static void MarkSelf(ScanReport r, string shown)
+        {
+            if (r != null) AddSelf(r, shown ?? "");
+        }
+
+        static void AddSelf(ScanReport r, string shown)
+        {
+            if (!r.RspSeen.Add("self|" + shown)) return;
+            r.Add(Severity.Warning, "self-overwrite", shown, 0, "Law Package Checker 自身のファイル（検査のコードや決まり）を置き換える行き先です。Law Package Checker の更新でなければ、インポートしないでください", null);
+        }
+
+        // =====================================================================
+        // コンパイルの設定ファイル（csc.rsp など）
+        // =====================================================================
+        // ここに書かれたファイルは、拡張子が .cs でなくてもスクリプトとしてコンパイルされる。
+        // 拡張子だけで「スクリプトではない」と決めると、.txt などに入れたコードを見落とす。
+
+        static void ReadRsp(ScanReport r, string shown, byte[] data)
+        {
+            if (!r.RspSeen.Add("rsp|" + shown)) return;
+            List<string> odd = new List<string>();
+            bool nested = false;
+            foreach (string line in DecodeText(data).Split('\n'))
+            {
+                string l = line.Trim();
+                if (l.Length == 0 || l[0] == '#') continue;
+                foreach (string raw in RspTokens(l))
+                {
+                    string tk = raw.Replace("\"", "");
+                    if (tk.Length == 0) continue;
+                    if (tk[0] == '@')
+                    {
+                        nested = true;
+                        continue;
+                    }
+                    if (tk[0] == '-' || tk[0] == '/')
+                    {
+                        int colon = tk.IndexOf(':');
+                        if (colon < 0) continue;
+                        string opt = tk.Substring(1, colon - 1).ToLowerInvariant();
+                        string value = tk.Substring(colon + 1);
+                        if (opt == "recurse")
+                        {
+                            AddRspName(r.RspSources, value, ".cs", odd);
+                        }
+                        else if (opt == "r" || opt == "reference" || opt == "a" || opt == "analyzer" || opt == "addmodule" || opt == "l" || opt == "link")
+                        {
+                            foreach (string part in value.Split(',', ';'))
+                            {
+                                int eq = part.IndexOf('=');
+                                AddRspName(r.RspBinaries, eq >= 0 ? part.Substring(eq + 1) : part, ".dll", odd);
+                            }
+                        }
+                        continue;
+                    }
+                    AddRspName(r.RspSources, tk, ".cs", odd);
+                }
+            }
+            if (nested)
+            {
+                r.RspAll = true;
+                r.Add(Severity.Warning, "rsp-nested", shown, 0, "コンパイルの設定ファイルが、別の設定ファイルを読み込む指定になっています。どのファイルがスクリプトとして読み込まれるかを追い切れないので、ほかのファイルもスクリプトとして調べます", null);
+            }
+            if (odd.Count > 0)
+                r.Add(Severity.Warning, "rsp-source", shown, 0, "コンパイルの設定ファイルが、.cs や .dll 以外のファイルをコードとして読み込ませる指定になっています: " + Shorten(string.Join(", ", odd.ToArray()), 120), null);
+        }
+
+        static List<string> RspTokens(string line)
+        {
+            List<string> list = new List<string>();
+            StringBuilder sb = new StringBuilder();
+            bool quoted = false;
+            foreach (char c in line)
+            {
+                if (c == '"') { quoted = !quoted; sb.Append(c); continue; }
+                if (!quoted && (c == ' ' || c == '\t' || c == '\r'))
+                {
+                    if (sb.Length > 0) { list.Add(sb.ToString()); sb.Length = 0; }
+                    continue;
+                }
+                sb.Append(c);
+            }
+            if (sb.Length > 0) list.Add(sb.ToString());
+            return list;
+        }
+
+        // 名前（フォルダを除いた最後の部分）を覚える。いつもの拡張子（usual）のものは、拡張子で検査されるので覚えない。
+        static void AddRspName(List<string> list, string value, string usual, List<string> odd)
+        {
+            string v = value.Trim().Replace('\\', '/').TrimEnd(' ', '.');
+            int slash = v.LastIndexOf('/');
+            if (slash >= 0) v = v.Substring(slash + 1);
+            v = v.ToLowerInvariant();
+            if (v.Length == 0 || v.EndsWith(usual, StringComparison.Ordinal)) return;
+            if (list.Count < 256 && !list.Contains(v)) list.Add(v);
+            if (odd.Count < 8 && !odd.Contains(v)) odd.Add(v);
+        }
+
+        static bool RspHit(List<string> list, string path)
+        {
+            if (list.Count == 0) return false;
+            string v = path.Replace('\\', '/').TrimEnd(' ', '.');
+            int slash = v.LastIndexOf('/');
+            if (slash >= 0) v = v.Substring(slash + 1);
+            v = v.ToLowerInvariant();
+            foreach (string pattern in list)
+                if (WildMatch(pattern, v)) return true;
+            return false;
+        }
+
+        static bool WildMatch(string p, string t)
+        {
+            int pi = 0, ti = 0, star = -1, mark = 0;
+            while (ti < t.Length)
+            {
+                if (pi < p.Length && (p[pi] == '?' || p[pi] == t[ti])) { pi++; ti++; }
+                else if (pi < p.Length && p[pi] == '*') { star = pi++; mark = ti; }
+                else if (star >= 0) { pi = star + 1; ti = ++mark; }
+                else return false;
+            }
+            while (pi < p.Length && p[pi] == '*') pi++;
+            return pi == p.Length;
         }
 
         // =====================================================================
@@ -859,8 +1365,40 @@ namespace Lawdamassy.PackageScan
             if (ext == ".cs")
             {
                 byte[] data = ReadUpTo(s, MaxScriptBytes, out truncated);
-                ScanScript(r, shown, data, truncated);
+                ScanScript(r, shown, data, truncated, true);
                 return;
+            }
+            // コンパイルの設定ファイルが名指ししているファイルは、拡張子に関係なくコードとして調べる
+            if (r.RspSources.Count > 0 && RspHit(r.RspSources, name))
+            {
+                r.Add(Severity.Warning, "rsp-source", shown, 0, "コンパイルの設定ファイルの指定で、スクリプトとして読み込まれるファイルです（拡張子は " + (ext.Length == 0 ? "なし" : ext) + "）", null);
+                byte[] data = ReadUpTo(s, MaxScriptBytes, out truncated);
+                ScanScript(r, shown, data, truncated, true);
+                return;
+            }
+            if (ext != ".dll" && r.RspBinaries.Count > 0 && RspHit(r.RspBinaries, name))
+            {
+                r.Add(Severity.Warning, "rsp-source", shown, 0, "コンパイルの設定ファイルの指定で、プログラムとして読み込まれるファイルです（拡張子は " + (ext.Length == 0 ? "なし" : ext) + "）", null);
+                byte[] data = ReadUpTo(s, MaxDllBytes, out truncated);
+                ScanBinary(r, shown, data, truncated, true);
+                return;
+            }
+            if (r.RspAll && ext != ".dll" && ext != ".rsp" && ext != ".meta")
+            {
+                if (size > MaxRspBytes)
+                {
+                    if (!r.RspSkipped)
+                    {
+                        r.RspSkipped = true;
+                        r.Add(Severity.Warning, "too-big", shown, 0, "コンパイルの設定ファイルの指定を追い切れず、大きいファイルはスクリプトとしては調べていません", null);
+                    }
+                }
+                else
+                {
+                    byte[] data = ReadUpTo(s, MaxRspBytes, out truncated);
+                    ScanScript(r, shown, data, false, false);
+                    s = new MemoryStream(data, false);
+                }
             }
             if (ext == ".dll")
             {
@@ -906,6 +1444,7 @@ namespace Lawdamassy.PackageScan
             if (ext == ".rsp")
             {
                 r.Add(Severity.Caution, "compiler-option", shown, 0, "コンパイルの設定を変えるファイルです（安全でないコードを許可する設定などに使われます）", null);
+                ReadRsp(r, shown, ReadUpTo(s, MaxRspBytes, out truncated));
                 return;
             }
 
@@ -965,20 +1504,23 @@ namespace Lawdamassy.PackageScan
 
         // ---- スクリプト ----
 
-        static void ScanScript(ScanReport r, string path, byte[] data, bool truncated)
+        static void ScanScript(ScanReport r, string path, byte[] data, bool truncated, bool counted)
         {
-            r.ScriptCount++;
+            if (counted) r.ScriptCount++;
             if (truncated)
                 r.Add(Severity.Warning, "too-big", path, 0, "スクリプトが大きすぎて、途中までしか検査していません", null);
 
             string text = DecodeText(data);
+            if (counted && StrayZero(data))
+                r.Add(Severity.Caution, "zero-bytes", path, 0, "スクリプトに 0 のバイトが入っています（ふつうのスクリプトには入りません）", null);
             List<int> uLines = new List<int>();
             List<int> xLines = new List<int>();
+            List<int> hLines = new List<int>();
             List<KeyValuePair<int, string>> built = new List<KeyValuePair<int, string>>();
             string norm;
             try
             {
-                norm = Normalize(text, uLines, xLines, built);
+                norm = Normalize(text, uLines, xLines, built, hLines);
             }
             catch (RegexMatchTimeoutException)
             {
@@ -989,6 +1531,10 @@ namespace Lawdamassy.PackageScan
             int[] starts = LineStarts(norm);
             HashSet<string> tags = new HashSet<string>();
             Severity fileMax = Severity.Info;
+
+            foreach (int line in hLines)
+                r.Add(Severity.Warning, "hidden-char", path, line, "名前の途中に、画面に見えない文字が入っています（機能の名前が検査から見えにくくなる書き方）", LineText(norm, starts, line));
+            if (hLines.Count > 0) { tags.Add("OBFUSCATE"); fileMax = Severity.Warning; }
 
             foreach (int line in uLines)
                 r.Add(Severity.Warning, "unicode-escape", path, line, "英数字を \\u の形で書いています（機能の名前が検査から見えにくくなる書き方）", LineText(norm, starts, line));
@@ -1048,10 +1594,11 @@ namespace Lawdamassy.PackageScan
                 }
             }
 
+            fileMax = FindTargets(r, path, norm, lower, starts, fileMax);
             fileMax = FindMarks(r, path, norm, lower, starts, tags, fileMax);
             ApplyCombos(r, path, tags, fileMax, false);
             foreach (string t in tags) r.Tag(t, path);
-            if (tags.Contains("AUTORUN")) r.AutoRunScriptCount++;
+            if (counted && tags.Contains("AUTORUN")) r.AutoRunScriptCount++;
 
             try
             {
@@ -1062,6 +1609,165 @@ namespace Lawdamassy.PackageScan
                 }
             }
             catch (RegexMatchTimeoutException) { }
+        }
+
+        // 消す相手を名前で決めてある削除（File.Delete("…")、AssetDatabase.DeleteAsset("…") など）を見つけて、相手の名前を指摘に書く。
+        // 「一覧して中身ごと消す」形でなくても、相手を1つずつ名前で書き並べれば同じことができるので、何が消えるのかを見せるため。
+        // 拾うのは、相手が文字でそのまま書いてあるか（Application.dataPath や Path.Combine でつないだ形を含む）、
+        // 文字を入れた変数・並び（配列など）を1段だけたどれるとき。
+        // 指摘にするのは、相手が Assets や Packages の中（自分で作ったものや、ほかの作者のものがある場所）か、
+        // プロジェクトのフォルダ全体・プロジェクトの外のときだけ。Temp や Library の中の作業用のファイルは、ふつうの片づけなので拾わない。
+        const int MaxTargets = 12;
+        static readonly Regex DeleteCall = new Regex(@"\b(?:Delete|DeleteFileOrDirectory|DeleteAsset|MoveAssetToTrash)\s*\(", RegexOptions.CultureInvariant, RegexTimeout);
+        static readonly Regex OneName = new Regex(@"^([A-Za-z_]\w*)\s*(\[[^\]\r\n]{0,40}\])?$", RegexOptions.CultureInvariant, RegexTimeout);
+        static readonly Regex AnyLit = new Regex(@"([@$]{0,2})""([^""\r\n]{0,260})""", RegexOptions.CultureInvariant, RegexTimeout);
+        static readonly Regex DataPathWord = new Regex(@"\bApplication\s*\.\s*dataPath\b", RegexOptions.CultureInvariant, RegexTimeout);
+        static readonly Regex PathGlue = new Regex(@"\b(?:UnityEngine\s*\.\s*)?Application\s*\.\s*dataPath\b|\b(?:System\s*\.\s*IO\s*\.\s*)?Path\s*\.\s*Combine\b|[\s(),+]", RegexOptions.CultureInvariant, RegexTimeout);
+
+        static Severity FindTargets(ScanReport r, string path, string norm, string lower, int[] starts, Severity fileMax)
+        {
+            if (lower.IndexOf("delete", StringComparison.Ordinal) < 0 && lower.IndexOf("moveassettotrash", StringComparison.Ordinal) < 0) return fileMax;
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> names = new HashSet<string>(StringComparer.Ordinal);
+            int total = 0;
+            Finding last = null;
+            try
+            {
+                int calls = 0;
+                for (Match m = DeleteCall.Match(norm); m.Success && calls < 200; m = m.NextMatch(), calls++)
+                {
+                    string arg = FirstArg(norm, m.Index + m.Length);
+                    if (string.IsNullOrEmpty(arg)) continue;
+                    List<string> targets = new List<string>();
+                    Match one = OneName.Match(arg);
+                    if (one.Success)
+                    {
+                        // 変数で渡している。同じ変数は1回だけたどる
+                        if (names.Count >= 16 || !names.Add(arg)) continue;
+                        LiteralsOf(norm, one.Groups[1].Value, one.Groups[2].Success, targets);
+                    }
+                    else Resolve(arg, targets);
+                    int line = LineOf(starts, m.Index);
+                    foreach (string raw in targets)
+                    {
+                        string t = raw.Trim();
+                        int kind = t.Length == 0 ? 0 : TargetKind(t);
+                        if (kind == 0 || !seen.Add(t)) continue;
+                        total++;
+                        if (total > MaxTargets) continue;
+                        bool wide = kind == 2;
+                        Severity s = wide ? Severity.Warning : Severity.Caution;
+                        last = r.Add(s, wide ? "target-delete-wide" : "target-delete", path, line,
+                            (wide ? "プロジェクトのフォルダ全体か、プロジェクトの外の場所を、名前で決めて消す処理です。" : "消す相手を名前で決めてある削除の処理です。") + "消す相手：「" + Shorten(t, 120) + "」",
+                            LineText(norm, starts, line));
+                        if (s > fileMax) fileMax = s;
+                    }
+                }
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                r.Add(Severity.Caution, "timeout", path, 0, "検査に時間がかかりすぎたため、一部の確認を省きました", null);
+            }
+            if (total > MaxTargets && last != null) last.Message += "（ほか " + (total - MaxTargets) + " か所）";
+            return fileMax;
+        }
+
+        // 変数 id に入っている文字（id = "…"）と、id を順に取り出している並び（foreach (… id in 並び)、並び[i]）の中の文字を集める。
+        static void LiteralsOf(string norm, string id, bool indexed, List<string> found)
+        {
+            string n = Regex.Escape(id);
+            string body = null;
+            if (indexed)
+            {
+                body = ListBody(norm, n);
+                if (body != null) AddLiterals(body, found);
+                return;
+            }
+            Regex assign = new Regex(@"\b" + n + @"\s*=>?\s*([^;=>][^;]{0,300});", RegexOptions.CultureInvariant, RegexTimeout);
+            for (Match m = assign.Match(norm); m.Success && found.Count < 40; m = m.NextMatch()) Resolve(m.Groups[1].Value.Trim(), found);
+            Regex each = new Regex(@"\bforeach\s*\(\s*[\w.<>\[\],]{1,80}\s+" + n + @"\s+in\s+(?:([A-Za-z_]\w*)\s*\)|new\b[^{;]{0,80}\{([^{}]{0,8000})\})", RegexOptions.CultureInvariant, RegexTimeout);
+            for (Match m = each.Match(norm); m.Success && found.Count < 40; m = m.NextMatch())
+            {
+                body = m.Groups[2].Success ? m.Groups[2].Value : ListBody(norm, Regex.Escape(m.Groups[1].Value));
+                if (body != null) AddLiterals(body, found);
+            }
+        }
+
+        // 並びを作っている所（名前 = { "…", "…" } や 名前 = new … { "…", "…" }）の、かっこの中身を返す。無ければ null。
+        static string ListBody(string norm, string escapedName)
+        {
+            Regex init = new Regex(@"\b" + escapedName + @"\s*=\s*(?:new\b[^{;]{0,80})?\{([^{}]{0,8000})\}", RegexOptions.CultureInvariant, RegexTimeout);
+            Match m = init.Match(norm);
+            return m.Success ? m.Groups[1].Value : null;
+        }
+
+        static void AddLiterals(string body, List<string> found)
+        {
+            for (Match s = StrLit.Match(body); s.Success && found.Count < 40; s = s.NextMatch()) found.Add(s.Groups[1].Value);
+        }
+
+        // 呼び出しの最初の引数の式を取り出す（start は「(」の次）。長すぎる、行をまたぐ文字列があるなど、読み取れないときは null。
+        static string FirstArg(string t, int start)
+        {
+            int depth = 0;
+            int end = Math.Min(t.Length, start + 400);
+            for (int i = start; i < end; i++)
+            {
+                char c = t[i];
+                if (c == '"')
+                {
+                    bool verbatim = (i > start && t[i - 1] == '@') || (i > start + 1 && t[i - 1] == '$' && t[i - 2] == '@');
+                    for (i++; i < end && t[i] != '"'; i++)
+                    {
+                        if (t[i] == '\n') return null;
+                        if (!verbatim && t[i] == '\\') i++;
+                    }
+                    continue;
+                }
+                if (c == '(' || c == '[' || c == '{') depth++;
+                else if (c == ')' || c == ']' || c == '}')
+                {
+                    if (depth == 0) return t.Substring(start, i - start).Trim();
+                    depth--;
+                }
+                else if (c == ',' && depth == 0) return t.Substring(start, i - start).Trim();
+                else if (c == ';') return null;
+            }
+            return null;
+        }
+
+        // 式が、文字だけ、または文字と Application.dataPath・Path.Combine だけでできているとき、つないだ場所を1つ足す。
+        // 途中に変数をはさむ形（$"…{x}…"、"…" + name）は、相手が決まっていないので足さない。
+        static void Resolve(string expr, List<string> found)
+        {
+            if (PathGlue.Replace(AnyLit.Replace(expr, string.Empty), string.Empty).Length != 0) return;
+            List<string> parts = new List<string>();
+            bool glued = DataPathWord.IsMatch(expr);
+            if (glued) parts.Add("Assets");
+            for (Match m = AnyLit.Match(expr); m.Success; m = m.NextMatch())
+            {
+                if (m.Groups[1].Value.IndexOf('$') >= 0 && m.Groups[2].Value.IndexOf('{') >= 0) return;
+                parts.Add(m.Groups[2].Value);
+            }
+            if (parts.Count == 0) return;
+            if (parts.Count == 1 && !glued) { found.Add(parts[0]); return; }
+            string joined = string.Join("/", parts.ToArray()).Replace("\\\\", "/").Replace('\\', '/');
+            while (joined.IndexOf("//", StringComparison.Ordinal) >= 0) joined = joined.Replace("//", "/");
+            found.Add(joined);
+        }
+
+        // 消す相手の場所の種類。0 = 指摘にしない（Temp や Library の中の作業用のファイルなど）、
+        // 1 = Assets や Packages の中、2 = プロジェクトのフォルダ全体（Assets など）か、プロジェクトの外（ドライブからの場所、上の階層）。
+        static int TargetKind(string t)
+        {
+            string c = t.Replace("\\\\", "/").Replace('\\', '/').Trim().ToLowerInvariant();
+            while (c.StartsWith("./", StringComparison.Ordinal)) c = c.Substring(2);
+            if (c.Length > 0 && (c[0] == '/' || c[0] == '~' || c[0] == '%')) return 2;
+            c = c.TrimEnd('/');
+            if (c.Length == 0 || c == "." || c == ".." || c == "assets" || c == "packages" || c == "projectsettings" || c == "library" || c == "usersettings") return 2;
+            if (c.Length >= 2 && c[1] == ':') return 2;
+            if (c.StartsWith("../", StringComparison.Ordinal) || c.EndsWith("/..", StringComparison.Ordinal) || c.IndexOf("/../", StringComparison.Ordinal) >= 0) return 2;
+            return c.StartsWith("assets/", StringComparison.Ordinal) || c.StartsWith("packages/", StringComparison.Ordinal) ? 1 : 0;
         }
 
         // 目印の決まりを調べて、見つけた場所（文字の位置）を返す。無ければ -1。
@@ -1173,15 +1879,17 @@ namespace Lawdamassy.PackageScan
                 }
             }
 
-            // ドライブを全部回らなくても、ユーザーフォルダの中を消せば被害は同じ
-            if (tags.Contains("AUTORUN"))
+            // ドライブを全部回らなくても、ユーザーフォルダの中を消せば被害は同じ。
+            // インポートした直後に動く作り（AUTORUN）のほか、ボタンを押さなくてもあとで動く作り（TRIGGER：シーンを開いたとき、アップロードの前など）も見る
+            bool auto = tags.Contains("AUTORUN");
+            if (auto || tags.Contains("TRIGGER"))
             {
                 // 一覧と、中身ごとの削除が近くにあるときだけ（離れた場所で別の用途に使っているだけの道具を巻き込まないため）
                 int at = MarkAt("HOME", norm, lower);
                 if (at >= 0 && MarksNear("ENUMDIRS", "RDEL", norm, lower, starts, 15))
                 {
                     int line = LineOf(starts, at);
-                    r.Add(Severity.Danger, "combo-home-wipe", path, line, "ユーザーフォルダやドライブ直下のフォルダを一覧して中身ごと消せる形で、インポートした直後に自動で動く作りです", LineText(norm, starts, line));
+                    r.Add(Severity.Danger, "combo-home-wipe", path, line, "ユーザーフォルダやドライブ直下のフォルダを一覧して中身ごと消せる形で、" + (auto ? "インポートした直後に自動で動く作りです" : "ボタンを押さなくても、あとで自動で動く作りです（シーンを開いたとき、アップロードの前など）"), LineText(norm, starts, line));
                     fileMax = Severity.Danger;
                 }
             }
@@ -1248,11 +1956,19 @@ namespace Lawdamassy.PackageScan
             {
                 r.Add(Severity.Warning, "combo-shell", path, 0, "コマンドプロンプトや PowerShell を起動して、命令を実行できる形です", null);
                 if (Severity.Warning > fileMax) fileMax = Severity.Warning;
+                // 命令の書き方はいくらでも変えられるので、中身までは読み切れない。ボタンを押さなくても動く作りのときは、インポートの前に聞く
+                bool auto = tags.Contains("AUTORUN");
+                if (!binary && (auto || tags.Contains("TRIGGER")))
+                    r.Add(Severity.Warning, "combo-shell-auto", path, 0, "コマンドプロンプトや PowerShell を起動して命令を実行できる形で、" + (auto ? "インポートした直後に自動で動く作りです" : "ボタンを押さなくても、あとで自動で動く作りです（シーンを開いたとき、アップロードの前など）") + "。命令の中身までは、この検査では読み切れません", null);
             }
             if (tags.Contains("OUTSIDE") && tags.Contains("RECURSE") && tags.Contains("DELETE"))
             {
                 r.Add(Severity.Warning, "combo-outside-delete", path, 0, "プロジェクトの外の場所を扱い、フォルダを中身ごと消せる形です", null);
                 if (Severity.Warning > fileMax) fileMax = Severity.Warning;
+                // 一覧しなくても、場所を直接指して中身ごと消せる。ボタンを押さなくても動く作りのときは、インポートの前に聞く
+                bool auto = tags.Contains("AUTORUN");
+                if (!binary && (auto || tags.Contains("TRIGGER")))
+                    r.Add(Severity.Warning, "combo-outside-auto", path, 0, "プロジェクトの外の場所を扱い、フォルダを中身ごと消せる形で、" + (auto ? "インポートした直後に自動で動く作りです" : "ボタンを押さなくても、あとで自動で動く作りです（シーンを開いたとき、アップロードの前など）"), null);
             }
             if (tags.Contains("CRYPTO") && tags.Contains("ENUM") && (tags.Contains("OUTSIDE") || tags.Contains("DRIVES")))
             {
@@ -1265,23 +1981,35 @@ namespace Lawdamassy.PackageScan
             }
         }
 
+        // 文字コードは、Unity のコンパイラーと同じ見方をする: 先頭の印（BOM）があればそれに従い、無ければ UTF-8。
+        // 「0 のバイトが多ければ UTF-16」とは決めつけない（コメントに 0 のバイトを並べるだけで、本文を読めなくできてしまうため）。
+        // 0 の文字は捨てる。コードの中には書けない文字なので、捨てても意味は変わらず、
+        // 印の無い UTF-16 や UTF-32 で書かれた英数字もそのまま読める。
         static string DecodeText(byte[] d)
         {
-            if (d.Length >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF) return Encoding.UTF8.GetString(d, 3, d.Length - 3);
-            if (d.Length >= 2 && d[0] == 0xFF && d[1] == 0xFE) return Encoding.Unicode.GetString(d, 2, d.Length - 2);
-            if (d.Length >= 2 && d[0] == 0xFE && d[1] == 0xFF) return Encoding.BigEndianUnicode.GetString(d, 2, d.Length - 2);
-            // BOM なしの UTF-16 かどうかを、0 のバイトの多さで見分ける
-            int zeros = 0;
-            int look = Math.Min(d.Length, 2000);
-            for (int i = 1; i < look; i += 2) if (d[i] == 0) zeros++;
-            if (look >= 16 && zeros > look / 4) return Encoding.Unicode.GetString(d);
-            return Encoding.UTF8.GetString(d);
+            string s;
+            if (d.Length >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF) s = Encoding.UTF8.GetString(d, 3, d.Length - 3);
+            else if (d.Length >= 2 && d[0] == 0xFF && d[1] == 0xFE) s = Encoding.Unicode.GetString(d, 2, d.Length - 2);
+            else if (d.Length >= 2 && d[0] == 0xFE && d[1] == 0xFF) s = Encoding.BigEndianUnicode.GetString(d, 2, d.Length - 2);
+            else s = Encoding.UTF8.GetString(d);
+            if (s.IndexOf('\0') < 0) return s;
+            StringBuilder sb = new StringBuilder(s.Length);
+            foreach (char c in s) if (c != '\0') sb.Append(c);
+            return sb.ToString();
+        }
+
+        /// UTF-16 の印が無いのに、0 のバイトが入っているか。
+        static bool StrayZero(byte[] d)
+        {
+            if (d.Length >= 2 && ((d[0] == 0xFF && d[1] == 0xFE) || (d[0] == 0xFE && d[1] == 0xFF))) return false;
+            return Array.IndexOf(d, (byte)0) >= 0;
         }
 
         // 見つけやすい形に直す: \\u や \\x で書いた文字を元の文字に戻し、足し算で分割した文字列をつなぐ。
         // 改行の数は変えない（行番号がずれないように）。
-        static string Normalize(string text, List<int> uLines, List<int> xLines, List<KeyValuePair<int, string>> built)
+        static string Normalize(string raw, List<int> uLines, List<int> xLines, List<KeyValuePair<int, string>> built, List<int> hLines)
         {
+            string text = HoistComments(StripFormat(raw, hLines));
             string t = text.IndexOf("\\u", StringComparison.Ordinal) < 0 ? text : UEscape.Replace(text, delegate(Match m)
             {
                 char c = (char)Convert.ToInt32(m.Groups[2].Value, 16);
@@ -1289,6 +2017,21 @@ namespace Lawdamassy.PackageScan
                 if (c < 0x80 && (char.IsLetterOrDigit(c) || c == '_') && uLines.Count < 5) uLines.Add(CountLine(text, m.Index));
                 return m.Groups[1].Value + c;
             });
+            // \U のあとに 8 桁で書く形（\u の 4 桁と同じ意味）
+            if (t.IndexOf("\\U", StringComparison.Ordinal) >= 0)
+            {
+                string wide = t;
+                t = U8Escape.Replace(wide, delegate(Match m)
+                {
+                    int code = Convert.ToInt32(m.Groups[2].Value, 16);
+                    if (code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) return m.Value;
+                    if (code >= 0x10000) return m.Groups[1].Value + char.ConvertFromUtf32(code);
+                    char c = (char)code;
+                    if (c == '\r' || c == '\n' || c == '"' || c == '\\') return m.Value;
+                    if (c < 0x80 && (char.IsLetterOrDigit(c) || c == '_') && uLines.Count < 5) uLines.Add(CountLine(wide, m.Index));
+                    return m.Groups[1].Value + c;
+                });
+            }
             string before = t;
             if (t.IndexOf("\\x", StringComparison.Ordinal) >= 0) t = XEscape.Replace(t, delegate(Match m)
             {
@@ -1298,6 +2041,205 @@ namespace Lawdamassy.PackageScan
                 return m.Groups[1].Value + c;
             });
             return ExpandBuilt(JoinConcats(t), built);
+        }
+
+        static bool IsWordChar(char c)
+        {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        }
+
+        // 画面に見えない文字（幅ゼロの空白や、文字の向きを変える印など）を取り除く。
+        // C# は、名前の途中にこの種の文字があっても無いものとして扱うので、「Del<見えない文字>ete」は Delete と同じ機能を指す。
+        // 英数字にはさまれていた行を hLines に入れる。改行は取り除かない。
+        static string StripFormat(string t, List<int> hLines)
+        {
+            int first = -1;
+            for (int i = 0; i < t.Length; i++)
+            {
+                char c = t[i];
+                if (c < 0xAD) continue;
+                if (c == 0xAD || (c >= 0x600 && c < 0x3000 && IsFormat(t, i)) || c >= 0xD800 && IsFormat(t, i)) { first = i; break; }
+            }
+            if (first < 0) return t;
+            StringBuilder sb = new StringBuilder(t.Length);
+            sb.Append(t, 0, first);
+            int line = -1;
+            for (int i = first; i < t.Length; i++)
+            {
+                char c = t[i];
+                bool cut = c >= 0xAD && (c == 0xAD || IsFormat(t, i));
+                if (!cut) { sb.Append(c); continue; }
+                bool pair = char.IsHighSurrogate(c) && i + 1 < t.Length;
+                int next = i + (pair ? 2 : 1);
+                if (hLines.Count < 5 && sb.Length > 0 && IsWordChar(sb[sb.Length - 1]))
+                {
+                    int k = next;
+                    while (k < t.Length && t[k] >= 0xAD && (t[k] == 0xAD || IsFormat(t, k))) k += char.IsHighSurrogate(t[k]) ? 2 : 1;
+                    if (k < t.Length && IsWordChar(t[k]))
+                    {
+                        int at = CountLine(t, i);
+                        if (at != line) { hLines.Add(at); line = at; }
+                    }
+                }
+                if (pair) i++;
+            }
+            return sb.ToString();
+        }
+
+        static bool IsFormat(string t, int i)
+        {
+            char c = t[i];
+            if (char.IsLowSurrogate(c)) return false;
+            if (char.IsHighSurrogate(c)) return i + 1 < t.Length && char.IsLowSurrogate(t[i + 1]) && CharUnicodeInfo.GetUnicodeCategory(t, i) == UnicodeCategory.Format;
+            return CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.Format;
+        }
+
+        // 名前とかっこの間、名前と「.」の間、文字列の足し算の間にはさまれたコメントを、その行の終わりに移す。
+        //   Delete /* 説明 */ (path, true)   →   Delete (path, true) /* 説明 */
+        // コンパイラーにとってはどちらも同じ意味だが、決まり（正規表現）は「名前のすぐ後ろにかっこ」の形しか見ていないため。
+        // 取り除くのではなく移すだけなので、コメントに見せかけた本物のコードがあっても、検査の対象から消えることはない。
+        // 改行の数は変えない（コメントの中の改行は、行の終わりにまとめて戻す）。
+        static string HoistComments(string t)
+        {
+            if (t.IndexOf("/*", StringComparison.Ordinal) < 0 && t.IndexOf("//", StringComparison.Ordinal) < 0) return t;
+            int n = t.Length;
+            List<int> from = new List<int>();
+            List<int> to = new List<int>();
+            int i = 0;
+            while (i < n)
+            {
+                char c = t[i];
+                if (c == '/' && i + 1 < n && t[i + 1] == '/')
+                {
+                    int e = t.IndexOf('\n', i);
+                    if (e < 0) e = n;
+                    if (e > i && t[e - 1] == '\r') e--;
+                    from.Add(i); to.Add(e);
+                    i = e;
+                }
+                else if (c == '/' && i + 1 < n && t[i + 1] == '*')
+                {
+                    int e = t.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                    e = e < 0 ? n : e + 2;
+                    from.Add(i); to.Add(e);
+                    i = e;
+                }
+                else if (c == '"')
+                {
+                    bool verbatim = (i > 0 && t[i - 1] == '@') || (i > 1 && t[i - 1] == '$' && t[i - 2] == '@');
+                    int j = i + 1;
+                    while (j < n)
+                    {
+                        char d = t[j];
+                        if (verbatim)
+                        {
+                            if (d == '"') { if (j + 1 < n && t[j + 1] == '"') { j += 2; continue; } break; }
+                        }
+                        else
+                        {
+                            if (d == '\\') { j += 2; continue; }
+                            if (d == '"' || d == '\n') break;
+                        }
+                        j++;
+                    }
+                    i = j < n ? j + 1 : n;
+                }
+                else if (c == '\'')
+                {
+                    // 文字1つ（'a'、'\n'、'A' など）。閉じる ' が近くに無ければ、文字ではないものとして進む
+                    int j = i + 1;
+                    if (j < n && t[j] == '\\') j += 2; else j++;
+                    int stop = Math.Min(n, i + 12);
+                    while (j < stop && t[j] != '\'' && t[j] != '\n') j++;
+                    i = j < stop && t[j] == '\'' ? j + 1 : i + 1;
+                }
+                else if (c == '#')
+                {
+                    // 行の先頭の # は、コンパイラーへの指示。その行の中の /* はコメントの始まりではない
+                    int b = i - 1;
+                    while (b >= 0 && (t[b] == ' ' || t[b] == '\t')) b--;
+                    if (b < 0 || t[b] == '\n')
+                    {
+                        int e = t.IndexOf('\n', i);
+                        i = e < 0 ? n : e;
+                    }
+                    else i++;
+                }
+                else i++;
+            }
+            if (from.Count == 0) return t;
+
+            // 移すコメントを決める。前後の文字は、空白と、となりのコメントを飛ばして見る
+            int count = from.Count;
+            bool[] move = new bool[count];
+            int[] after = new int[count];
+            int[] before = new int[count];
+            bool any = false;
+            // コメントが何千行も続いていても時間がかからないよう、となりのコメントの答えを使い回す
+            for (int k = 0; k < count; k++)
+            {
+                int a = from[k] - 1;
+                while (a >= 0 && char.IsWhiteSpace(t[a])) a--;
+                if (k > 0 && a >= 0 && a < to[k - 1]) a = before[k - 1];
+                before[k] = a;
+            }
+            for (int k = count - 1; k >= 0; k--)
+            {
+                int b = to[k];
+                while (b < n && char.IsWhiteSpace(t[b])) b++;
+                if (k + 1 < count && b == from[k + 1]) b = after[k + 1];
+                after[k] = b;
+            }
+            for (int k = 0; k < count; k++)
+            {
+                int a = before[k];
+                int b = after[k];
+                if (a < 0 || b >= n) continue;
+                char left = t[a], right = t[b];
+                bool hit = ((IsWordChar(left) || left == '.') && (right == '(' || right == '.'))
+                        || (left == '.' && IsWordChar(right))
+                        || (left == '"' && right == '+')
+                        || (left == '+' && (right == '"' || right == '@' || right == '$'));
+                if (!hit) continue;
+                move[k] = true;
+                any = true;
+            }
+            if (!any) return t;
+
+            StringBuilder sb = new StringBuilder(n + 16);
+            StringBuilder held = new StringBuilder();
+            int heldLines = 0;
+            int release = 0;
+            int pos = 0;
+            for (int k = 0; k <= count; k++)
+            {
+                if (k < count && !move[k]) continue;
+                int end = k < count ? from[k] : n;
+                // ここまでの本文を書き出す。預かっているコメントは、続きの相手（かっこなど）を過ぎたあとの最初の改行の手前に戻す
+                while (held.Length > 0)
+                {
+                    int nl = t.IndexOf('\n', Math.Max(pos, release), Math.Max(0, end - Math.Max(pos, release)));
+                    if (nl < 0 || nl >= end) break;
+                    int stop = nl > pos && t[nl - 1] == '\r' ? nl - 1 : nl;
+                    sb.Append(t, pos, stop - pos).Append(' ').Append(held.ToString()).Append(t, stop, nl + 1 - stop).Append('\n', heldLines);
+                    held.Length = 0;
+                    heldLines = 0;
+                    pos = nl + 1;
+                }
+                if (end > pos) sb.Append(t, pos, end - pos);
+                if (k == count) break;
+                for (int q = from[k]; q < to[k]; q++)
+                {
+                    char c = t[q];
+                    if (c == '\n') { heldLines++; held.Append(' '); }
+                    else if (c != '\r') held.Append(c);
+                }
+                held.Append(' ');
+                if (after[k] > release) release = after[k];
+                pos = to[k];
+            }
+            if (held.Length > 0) sb.Append(' ').Append(held.ToString()).Append('\n', heldLines);
+            return sb.ToString();
         }
 
         sealed class Insert

@@ -19,6 +19,8 @@
 #   値の前後の空白は無視される。# で始まる行は説明。
 #
 # 決まりを足したり強くしたりしたら、誤検出の調査（自作の製品、Unity 標準、VRChat SDK）をやり直すこと。
+# このファイルを少しでも変えたら、ImportGate.cs の RulesSha256 も新しい値に書き換えること
+# （違っていると「配布されたときの内容と違います」と出て、検査が止まる。値は PackageScanner.RulesFingerprint で出せる）。
 
 format = 1
 
@@ -77,7 +79,7 @@ severity = Warning
 hint = process
 hint = shellexecute
 hint = winexec
-pattern = \bProcess\s*\.\s*Start\b|\bProcessStartInfo\b|\bShellExecute(?:Ex)?[AW]?\b|\bWinExec\b|\bCreateProcess[AW]?\b
+pattern = \bProcess\s*\.\s*Start\b|\bProcessStartInfo\b|\bnew\s+(?:System\s*\.\s*Diagnostics\s*\.\s*)?Process\s*[({]|\bShellExecute(?:Ex)?[AW]?\b|\bWinExec\b|\bCreateProcess[AW]?\b
 message = 外部のプログラムを起動する処理があります
 
 [rule shell-name]
@@ -99,7 +101,8 @@ hint = attrib
 hint = icacls
 hint = takeown
 hint = /c
-pattern = "(?:cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin|schtasks|taskkill|attrib|icacls|takeown)(?:\.exe)?"|\b(?:cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin)\.exe\b|"\s*/c\s+
+hint = comspec
+pattern = "(?:cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin|schtasks|taskkill|attrib|icacls|takeown)(?:\.exe)?"|\b(?:cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin)\.exe\b|"\s*/c\s+|"ComSpec"|%ComSpec%
 message = コマンドプロンプトや PowerShell などの名前の文字列があります
 
 [rule encoded-command]
@@ -261,6 +264,9 @@ hint = :/
 pattern = \bEnvironment\s*\.\s*GetFolderPath\b|\bSpecialFolder\b|\bGetEnvironmentVariable\b|\bExpandEnvironmentVariables\b|\bGetPathRoot\b|\bUSERPROFILE\b|\bAPPDATA\b|%[A-Za-z]{3,}%|"[A-Za-z]:[\\/][^"\n]{0,200}"
 message = プロジェクトの外（ユーザーフォルダやドライブ直下など）の場所を扱っています
 
+# 属性は [InitializeOnLoad] とも [InitializeOnLoadAttribute] とも書ける（どちらも同じ意味）。
+# ScriptedImporter は、対応する拡張子のファイルがインポートされたときに動く（そのファイルを同じパッケージに入れておける）。
+# ModuleInitializer は、プログラムが読み込まれた瞬間に動く。
 [rule auto-run]
 tag = AUTORUN
 severity = Info
@@ -268,8 +274,25 @@ hint = initializeonload
 hint = didreloadscripts
 hint = assetpostprocessor
 hint = assetmodificationprocessor
-pattern = \bInitializeOnLoad(?:Method)?\b|\bDidReloadScripts\b|\bRuntimeInitializeOnLoadMethod\b|\bAssetPostprocessor\b|\bAssetModificationProcessor\b
+hint = scriptedimporter
+hint = moduleinitializer
+pattern = \b(?:Runtime)?InitializeOnLoad(?:Method)?(?:Attribute)?\b|\bDidReloadScripts(?:Attribute)?\b|\bAssetPostprocessor\b|\bAssetModificationProcessor\b|\bScriptedImporter(?:Attribute)?\b|\bModuleInitializer(?:Attribute)?\b
 message = インポートした直後に、何も押さなくても自動で動く作りです
+
+# インポートの直後ではないが、ボタンを押さなくても動く作り。単独では何も言わない（ふつうの道具にとても多い）。
+# 「一覧して中身ごと消す形」と同じファイルにあるときだけ、検査コード側で止める対象にする（combo-home-wipe）。
+[rule later-run]
+tag = TRIGGER
+severity = Info
+hint = execute
+hint = overlay
+hint = ivrcsdk
+hint = processbuild
+hint = processscene
+hint = enterplaymode
+hint = onopenasset
+pattern = \bExecute(?:Always|InEditMode)(?:Attribute)?\b|\[\s*(?:[A-Za-z_][\w.]*\.)?Overlay(?:Attribute)?\s*\(|\bIVRCSDK\w+Callback\b|\bI(?:Pre|Post)processBuild\w*\b|\bIProcessScene\w*\b|\bPostProcess(?:Build|Scene)(?:Attribute)?\b|\bInitializeOnEnterPlayMode(?:Attribute)?\b|\bOnOpenAsset(?:Attribute)?\b
+message = ボタンを押さなくても、あとで自動で動く作りです（シーンを開いたとき、アップロードやビルドの前など）
 
 [rule crypto]
 tag = CRYPTO
@@ -560,6 +583,9 @@ item = InitializeOnLoadAttribute
 item = InitializeOnLoadMethodAttribute
 item = AssetPostprocessor
 item = DidReloadScripts
+item = DidReloadScriptsAttribute
+item = ScriptedImporter
+item = ModuleInitializerAttribute
 
 [binary OBFUSCATE]
 severity = Warning

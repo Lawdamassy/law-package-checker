@@ -19,6 +19,7 @@ namespace Lawdamassy.PackageCheck
         const float MinList = 72f;
         const float ChipW = 46f;
         const int MaxFindings = 60;
+        const float HoldSeconds = 1.5f;
 
         sealed class Row
         {
@@ -37,7 +38,6 @@ namespace Lawdamassy.PackageCheck
         bool review;
         bool answered;
         bool answer;
-        bool armed;
         bool copied;
         Vector2 scroll;
         readonly List<Row> rows = new List<Row>();
@@ -45,6 +45,7 @@ namespace Lawdamassy.PackageCheck
         int hidden;
         int others;
         readonly HashSet<string> stopped = new HashSet<string>();
+        bool auto;
 
         /// インポートのとき。true なら続ける（Unity のインポート画面に戻る）。出すのは、止める対象の指摘だけ。
         public static bool Ask(ScanReport report, string package, Severity level)
@@ -92,6 +93,9 @@ namespace Lawdamassy.PackageCheck
         /// 中身を読めなかったとき。判定そのものができていないので、ふつうの「要確認」とは文を変える。
         bool Unread { get { return !Danger && report.Error != null; } }
 
+        /// インポートのときの「お知らせ」。名前で決めた場所を消す処理があるので、その場所を見せる。止める形ではない。
+        bool Note { get { return !review && level == Severity.Caution && report.Error == null; } }
+
         /// 検査だけをして、止める理由が見つからなかったとき。
         bool Quiet { get { return review && level < Severity.Warning && report.Error == null; } }
 
@@ -99,7 +103,7 @@ namespace Lawdamassy.PackageCheck
         bool Shown(Finding f)
         {
             if (review) return f.Severity >= Severity.Caution;
-            if (GatePolicy.Counts(f)) return true;
+            if (GatePolicy.Shows(f, auto)) return true;
             return f.Severity >= Severity.Warning && f.RuleId == "combo-auto-run" && stopped.Contains(f.Path ?? string.Empty);
         }
 
@@ -142,6 +146,7 @@ namespace Lawdamassy.PackageCheck
         {
             rows.Clear();
             stopped.Clear();
+            auto = GatePolicy.HasAuto(report);
             if (!review)
                 foreach (var f in report.Findings)
                     if (GatePolicy.Counts(f)) stopped.Add(f.Path ?? string.Empty);
@@ -238,6 +243,7 @@ namespace Lawdamassy.PackageCheck
             {
                 if (Quiet) return report.HasCode ? Tx.T("止める理由になる形は見つかりませんでした") : Tx.T("コードは入っていません");
                 if (Danger) return review ? Tx.T("被害につながる形の処理があります") : Tx.T("ファイルをまとめて消せる形の処理があります");
+                if (Note) return Tx.T("名前で決めた場所を消す処理があります");
                 return Unread ? Tx.T("中身を検査できませんでした") : Tx.T("確認が必要な処理があります");
             }
         }
@@ -257,10 +263,12 @@ namespace Lawdamassy.PackageCheck
                         : Tx.T("この検査はコードの形だけを見ていて、作者に悪意があるとは限りません。ただ、PC のファイルやフォルダをまとめて消したり、壊したりできる形です。配布元と中身を確かめられないなら、インポートしないでください。");
                 else if (Unread)
                     s = Tx.T("このパッケージは中身を読めなかったので、問題があるかどうかを判定できていません。配布元を信頼できる場合だけ進めてください。");
+                else if (Note)
+                    s = Tx.T("悪意があるとは限らず、誤検知のこともあります（ツールが自分の古いファイルや作業用のフォルダを片づけているだけ、ということもよくあります）。このパッケージには、下の場所を名前で決めて消す処理と、ボタンを押さなくても動く作りが入っています。自分のデータや、ほかの作者のフォルダが含まれていないかを確かめてから進めてください。");
                 else
                     s = review
                         ? Tx.T("悪意があるとは限りません（ブラウザを開く、ほかのツールを呼ぶ、といった処理でも出ます）。配布元を信頼できるなら、そのまま使って構いません。")
-                        : Tx.T("何を呼び出すのかを読み取れない書き方か、DLL の中の機能の名前だけが見つかりました。ファイルをまとめて消す形かどうかを、この検査では判定できていません。配布元を信頼できるなら、そのまま進めて構いません。");
+                        : Tx.T("悪意があるとは限らず、誤検知のこともあります。ただ、下の指摘は、この検査では安全かどうかを判定しきれていません（何を呼び出すのかを読み取れない書き方、自動で動くコマンドの起動、広い範囲やプロジェクトの外を名前で決めて消す処理、一部しか読めなかったファイル、検査やプロジェクトの土台を置き換える行き先など）。配布元を信頼できるなら、そのまま進めて構いません。");
                 return Unbroken(s);
             }
         }
@@ -297,6 +305,13 @@ namespace Lawdamassy.PackageCheck
         void OnEnable()
         {
             wantsMouseMove = true;
+            Ui.CancelHold();
+        }
+
+        void OnLostFocus()
+        {
+            // 長押しの途中でほかのウィンドウに移ったら、押していない扱いに戻す（離したことを受け取れないまま進まないように）
+            Ui.CancelHold();
         }
 
         void OnGUI()
@@ -314,7 +329,7 @@ namespace Lawdamassy.PackageCheck
             var tone = Danger ? Ui.Alert : Ui.Notice;
 
             float hx = Quiet ? 0f : 28f;
-            if (!Quiet) Ui.Icon(new Rect(Pad, y + 2f, 20f, 20f), EditorGUIUtility.FindTexture(Danger ? "console.erroricon.sml" : "console.warnicon.sml"));
+            if (!Quiet) Ui.Icon(new Rect(Pad, y + 2f, 20f, 20f), EditorGUIUtility.FindTexture(Danger ? "console.erroricon.sml" : Note ? "console.infoicon.sml" : "console.warnicon.sml"));
             Ui.Text(new Rect(Pad + hx, y, w - hx, 24f), Headline, Ui.Head, Ui.Ink);
             y += 30f;
 
@@ -359,13 +374,11 @@ namespace Lawdamassy.PackageCheck
             else if (Danger)
             {
                 if (Ui.Button(new Rect(right - 140f, by, 140f, 30f), Tx.T("インポートしない"), true)) Finish(false);
-                var risk = new Rect(right - 140f - 10f - 210f, by, 210f, 30f);
-                if (Ui.Button(risk, armed ? Tx.T("もう一度押すと進みます") : Tx.T("確かめたので進む…"), false))
-                {
-                    if (armed) Finish(true);
-                    armed = true;
-                }
-                if (armed) Ui.Frame(risk, tone, 6f, 1f);
+                // 押しまちがいで進まないよう、長押しにする（押している間だけ色が伸び、離すと最初からになる）
+                var risk = new Rect(right - 140f - 10f - 230f, by, 230f, 30f);
+                bool holding;
+                if (Ui.Hold(risk, Tx.T("確かめたので進む（長押し）"), Tx.T("そのまま押し続けてください"), HoldSeconds, tone, out holding)) Finish(true);
+                if (holding) Repaint();
             }
             else
             {

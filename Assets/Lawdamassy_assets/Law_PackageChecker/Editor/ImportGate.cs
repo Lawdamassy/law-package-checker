@@ -20,10 +20,17 @@ namespace Lawdamassy.PackageCheck
         const BindingFlags Any = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
         const string OnKey = "Lawdamassy.PackageCheck.GateOn";
         const string BlindKey = "Lawdamassy.PackageCheck.BlindWarned";
+        const string OffKey = "Lawdamassy.PackageCheck.OffTold";
+        const string RestKey = "Lawdamassy.PackageCheck.RestTold";
         const string RulesName = "PackageScanRules.txt";
 
+        /// 検査の決まり（PackageScanRules.txt）の指紋。決まりを差し替えられたまま検査しないために照合する。
+        /// 決まりのファイルを変えたら、PackageScanner.RulesFingerprint の値に書き換える。
+        const string RulesSha256 = "845b1ca74eddab18ccb63e97f0a2bfe7146143cc0ae9d041a34c2b1a96982eb9";
+
         static readonly Dictionary<string, ScanReport> cache = new Dictionary<string, ScanReport>();
-        static readonly List<EditorWindow> seen = new List<EditorWindow>();
+        /// インポート画面（の番号）ごとの、最後に検査した中身の印。
+        static readonly Dictionary<int, string> seen = new Dictionary<int, string>();
         static Type importWindowType;
         static PropertyInfo otherGuard;
         static bool otherGuardLooked;
@@ -49,6 +56,7 @@ namespace Lawdamassy.PackageCheck
         /// 見つからないときは検査が「検査できませんでした」を返すので、黙って通ることはない。
         internal static void LocateRules()
         {
+            PackageScanner.RulesHash = RulesSha256;
             string now = PackageScanner.RulesFile;
             if (!string.IsNullOrEmpty(now) && File.Exists(now)) return;
 
@@ -96,6 +104,46 @@ namespace Lawdamassy.PackageCheck
                 // 起動直後でアセットの一覧をまだ引けないことがある。次の検査の前にもう一度探す
             }
             if (string.IsNullOrEmpty(now)) PackageScanner.RulesFile = beside;
+        }
+
+        /// この検査自身が入っている場所と、そのファイルの GUID を検査コードに伝える。
+        /// そこを置き換えるパッケージ（検査のコードや決まりを差し替えられる）を、インポートの前に指摘するため。
+        static void Protect()
+        {
+            try
+            {
+                string file = PackageScanner.RulesFile;
+                if (string.IsNullOrEmpty(file) || !File.Exists(file)) return;
+                string dir = Path.GetDirectoryName(Path.GetFullPath(file));
+                string asset = null;
+                var info = UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(ImportGate).Assembly);
+                if (info != null)
+                {
+                    string inside = Path.GetFullPath(info.resolvedPath);
+                    if (dir.StartsWith(inside, StringComparison.OrdinalIgnoreCase)) asset = info.assetPath + dir.Substring(inside.Length).Replace('\\', '/');
+                }
+                if (asset == null)
+                {
+                    string project = Path.GetDirectoryName(Path.GetFullPath(Application.dataPath));
+                    if (!dir.StartsWith(project + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return;
+                    asset = dir.Substring(project.Length + 1).Replace('\\', '/');
+                }
+                var guids = new List<string>();
+                string folder = AssetDatabase.AssetPathToGUID(asset);
+                if (!string.IsNullOrEmpty(folder)) guids.Add(folder.ToLowerInvariant());
+                foreach (string f in Directory.GetFiles(dir))
+                {
+                    if (f.EndsWith(".meta", StringComparison.OrdinalIgnoreCase)) continue;
+                    string guid = AssetDatabase.AssetPathToGUID(asset + "/" + Path.GetFileName(f));
+                    if (!string.IsNullOrEmpty(guid)) guids.Add(guid.ToLowerInvariant());
+                }
+                PackageScanner.OwnPaths = new[] { asset };
+                PackageScanner.OwnGuids = guids.ToArray();
+            }
+            catch (Exception)
+            {
+                // 場所を引けなかったときは、この指摘だけが出ない。検査そのものは続ける
+            }
         }
 
         static string Physical(string assetPath)
@@ -148,6 +196,7 @@ namespace Lawdamassy.PackageCheck
             try
             {
                 LocateRules();
+                Protect();
                 EditorUtility.DisplayProgressBar(Tx.T("パッケージを検査しています"), Path.GetFileName(file), 0.5f);
                 report = PackageScanner.Scan(file);
             }
@@ -237,13 +286,20 @@ namespace Lawdamassy.PackageCheck
                 if (seen.Count > 0) seen.Clear();
                 return;
             }
-            // まだ見ていないインポート画面を1つ探す（古い画面が残っていても、新しい画面を見落とさない）
+            // まだ検査していない中身のインポート画面を1つ探す（古い画面が残っていても、新しい画面を見落とさない）。
+            // Unity は同じ画面を使い回して次のパッケージを出すことがあるので、画面そのものではなく、
+            // 画面が持っている中身（パッケージの名前と一覧）が入れ替わったかどうかで見分ける
             EditorWindow window = null;
+            string mark = null;
             foreach (var o in all)
             {
                 var w = o as EditorWindow;
-                if (w == null || seen.Contains(w)) continue;
+                if (w == null) continue;
+                string m = Mark(w);
+                string old;
+                if (seen.TryGetValue(w.GetInstanceID(), out old) && old == m) continue;
                 window = w;
+                mark = m;
                 break;
             }
             if (window == null) return;
@@ -256,9 +312,19 @@ namespace Lawdamassy.PackageCheck
             {
                 return;
             }
-            seen.RemoveAll(w => w == null);
-            seen.Add(window);
-            if (!On || OtherGuardOn()) return;
+            if (seen.Count > 64) seen.Clear();
+            seen[window.GetInstanceID()] = mark;
+            // 検査をしないで通すときは、黙って通さずにコンソールで知らせる（設定を書き換えられて切られていても気づけるように）
+            if (!On)
+            {
+                Tell(OffKey, "Package Checker: インポートの前の自動の検査は切ってあります。LawTool のメニューで戻せます");
+                return;
+            }
+            if (OtherGuardOn())
+            {
+                Tell(RestKey, "Package Checker: Law Hierarchy の検査が有効なので、こちらの自動の検査は休んでいます");
+                return;
+            }
 
             string name = string.Empty;
             ScanReport report;
@@ -276,8 +342,9 @@ namespace Lawdamassy.PackageCheck
                 report = new ScanReport { Source = name, Error = ex.GetType().Name + ": " + ex.Message };
             }
 
+            // Caution は「名前で決めた場所を消す処理がある」のお知らせ。止める形ではないが、消える場所を見せてから進んでもらう
             var level = GatePolicy.Level(report);
-            if (level < Severity.Warning) return;
+            if (level < Severity.Caution) return;
 
             bool go;
             try
@@ -310,6 +377,34 @@ namespace Lawdamassy.PackageCheck
             }
         }
 
+        /// Unity を開いている間に1回だけ、コンソールで知らせる。
+        static void Tell(string key, string message)
+        {
+            if (SessionState.GetBool(key, false)) return;
+            SessionState.SetBool(key, true);
+            Debug.LogWarning(Tx.T(message));
+        }
+
+        /// インポート画面がいま持っている中身の印。次のパッケージに入れ替わると、この印が変わる。
+        static string Mark(EditorWindow window)
+        {
+            try
+            {
+                var nameField = importWindowType.GetField("m_PackageName", Any);
+                var itemsField = importWindowType.GetField("m_ImportPackageItems", Any);
+                string name = nameField == null ? null : nameField.GetValue(window) as string;
+                var items = itemsField == null ? null : itemsField.GetValue(window) as Array;
+                if (items == null) return name + "|-";
+                object first = items.Length > 0 ? items.GetValue(0) : null;
+                string folder = first == null ? null : Field(first.GetType(), first, "sourceFolder") as string;
+                return name + "|" + items.Length + "|" + System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(items) + "|" + folder;
+            }
+            catch (Exception)
+            {
+                return "?";
+            }
+        }
+
         /// Unity のインポート画面が持っている一覧から、展開済みのファイルを読んで検査する。
         /// Unity の作りが変わって読めなかったときは、Error を入れて返す（黙って通さない）。
         static ScanReport Read(EditorWindow window, string name)
@@ -319,6 +414,10 @@ namespace Lawdamassy.PackageCheck
             if (items == null || items.Length == 0)
                 return new ScanReport { Source = name, Error = Tx.T("Unity のインポート画面から、中身の一覧を読み取れませんでした") };
 
+            LocateRules();
+            Protect();
+            var own = PackageScanner.OwnGuids;
+            var replaced = new List<string>();
             var list = new List<KeyValuePair<string, string>>();
             int unread = 0;
             foreach (var item in items)
@@ -331,6 +430,9 @@ namespace Lawdamassy.PackageCheck
                 object isFolder = Field(t, item, "isFolder");
                 string path = !string.IsNullOrEmpty(dest) ? dest : exported;
                 if (string.IsNullOrEmpty(path) || !(isFolder is bool)) { unread++; continue; }
+                // GUID がこの検査自身のファイルと同じなら、行き先の名前がどう書かれていても、そのファイルが置き換わる
+                string guid = Field(t, item, "guid") as string;
+                if (own != null && !string.IsNullOrEmpty(guid) && Array.IndexOf(own, guid.ToLowerInvariant()) >= 0) replaced.Add(path);
                 string asset = null;
                 if (!(bool)isFolder)
                 {
@@ -343,7 +445,6 @@ namespace Lawdamassy.PackageCheck
             ScanReport report;
             try
             {
-                LocateRules();
                 EditorUtility.DisplayProgressBar(Tx.T("パッケージを検査しています"), name, 0.5f);
                 report = PackageScanner.ScanFiles(name, list);
             }
@@ -351,6 +452,7 @@ namespace Lawdamassy.PackageCheck
             {
                 EditorUtility.ClearProgressBar();
             }
+            foreach (string path in replaced) PackageScanner.MarkSelf(report, path.Replace('\\', '/'));
             if (unread > 0 && report.Error == null)
                 report.Error = Tx.F("{0} 個のファイルは、中身を読み取れませんでした", unread);
             return report;
