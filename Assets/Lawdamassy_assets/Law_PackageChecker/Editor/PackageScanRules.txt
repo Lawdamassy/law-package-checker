@@ -1,0 +1,644 @@
+# PackageScanRules.txt
+# パッケージ検査の決まり。PackageScanCore.cs が読み込む（検査コードのとなりに置く）。
+#
+# ここに書くのは「被害につながる形」を表す正規表現と、名前の一覧だけ。実行されるコードは無い。
+# 検査コード（.cs）に直接書くと、検査コード自身が「削除やドライブの言葉が並んだスクリプト」として
+# 検査に引っかかるので、データとして分けてある。
+#
+# 書き方
+#   [rule 名前]    スクリプト（.cs）に当てる決まり。tag / severity / pattern / message が必要。
+#                  hint はいくつでも書ける（小文字）。本文にどれも無ければ、その決まりは調べない。
+#                  pattern が当たる文字列には、必ず hint のどれかが含まれるようにすること。
+#                  hint を書かなければ、必ず調べる。ignorecase = true で大文字小文字を区別しない。
+#   [mark 名前]    単独では何も言わない目印。組み合わせの判定だけに使う。hint が必要。
+#   [binary 印]    DLL / EXE の中に残った名前や文字列に当てる決まり。
+#                  exact = true は名前と完全一致、false は文字列の一部に含まれるか（大文字小文字を区別しない）。
+#   severity は Info（情報）/ Caution（注意）/ Warning（要確認）/ Danger（画面では「警告」。インポートを止める）。
+#   message は「書き方の形」を説明する文にする。作者の意図を決めつける言い方（盗む、隠すため、偽装、マルウェア）は使わない。
+#   検査は形しか見ていないので、ほかの作者の正当な製品に当たることがある。
+#   値の前後の空白は無視される。# で始まる行は説明。
+#
+# 決まりを足したり強くしたりしたら、誤検出の調査（自作の製品、Unity 標準、VRChat SDK）をやり直すこと。
+
+format = 1
+
+[rule drive-enum]
+tag = DRIVES
+severity = Warning
+hint = drive
+pattern = \bGetLogicalDrives\b|\bGetLogicalDriveStrings|\bGetDrives\s*\(
+message = PC のドライブを全部調べる処理があります
+
+# ドライブ1つの情報（空き容量など）を見るだけなら、よくある処理。全部を調べる形（上）とは分ける。
+[rule drive-info]
+tag = DRIVEINFO
+severity = Caution
+hint = driveinfo
+pattern = \bDriveInfo\b
+message = ドライブの情報（空き容量など）を調べる処理があります
+
+[rule delete]
+tag = DELETE
+severity = Caution
+hint = delete
+pattern = \bDelete\s*\(|\bDeleteFileOrDirectory\s*\(
+message = ファイルやフォルダを削除する処理があります
+
+[rule recursive]
+tag = RECURSE
+severity = Info
+hint = alldirectories
+hint = delete
+hint = directories
+pattern = \bSearchOption\s*\.\s*AllDirectories\b|\bDelete\s*\([^;\n]{0,200},\s*true\s*\)|\.\s*Delete\s*\(\s*true\s*\)|\bDeleteFileOrDirectory\s*\(|\b(?:Get|Enumerate)Directories\s*\(
+message = フォルダを中身ごと消す、または下の階層までたどる処理があります
+
+# 文字列だけでは実行できないので「要確認」。実行できる手段が同じファイルにあれば、検査コード側で「危険」にする（combo-shell-destroy）。
+[rule shell-destroy]
+tag = DESTROY
+severity = Warning
+ignorecase = true
+hint = /s
+hint = /f
+hint = /q
+hint = format
+hint = remove-item
+hint = vssadmin
+hint = cipher
+hint = diskpart
+hint = bcdedit
+hint = -rf
+pattern = \brd\s+/s\b|\brmdir\s+/s\b|\bdel\s+/[sfq]\b|\bformat\s+[a-z]:|\bRemove-Item\b[^"\n]{0,80}-Recurse|\bvssadmin\b|\bcipher\s+/w|\bdiskpart\b|\bbcdedit\b|\brm\s+-rf\b
+message = ファイルをまとめて消すコマンドの文字列があります
+
+[rule process]
+tag = PROCESS
+severity = Warning
+hint = process
+hint = shellexecute
+hint = winexec
+pattern = \bProcess\s*\.\s*Start\b|\bProcessStartInfo\b|\bShellExecute(?:Ex)?[AW]?\b|\bWinExec\b|\bCreateProcess[AW]?\b
+message = 外部のプログラムを起動する処理があります
+
+[rule shell-name]
+tag = SHELL
+severity = Caution
+ignorecase = true
+hint = cmd
+hint = powershell
+hint = pwsh
+hint = script
+hint = mshta
+hint = rundll32
+hint = regsvr32
+hint = certutil
+hint = bitsadmin
+hint = schtasks
+hint = taskkill
+hint = attrib
+hint = icacls
+hint = takeown
+hint = /c
+pattern = "(?:cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin|schtasks|taskkill|attrib|icacls|takeown)(?:\.exe)?"|\b(?:cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin)\.exe\b|"\s*/c\s+
+message = コマンドプロンプトや PowerShell などの名前の文字列があります
+
+[rule encoded-command]
+tag = ENCODED
+severity = Danger
+ignorecase = true
+hint = -e
+hint = invoke-expression
+hint = iex
+hint = hidden
+pattern = -e(?:nc|ncodedcommand)?\s+[A-Za-z0-9+/=]{40,}|\bInvoke-Expression\b|\bIEX\s*\(|-w(?:indowstyle)?\s+hidden\b
+message = 中身を読めない形にした PowerShell コマンドを実行する形です
+
+[rule dynamic-load]
+tag = DYNLOAD
+severity = Warning
+hint = assembly
+hint = appdomain
+hint = emit
+hint = csharpcodeprovider
+hint = dynamicmethod
+hint = functionpointer
+hint = virtual
+hint = writeprocessmemory
+hint = createremotethread
+pattern = \bAssembly\s*\.\s*Load\s*\((?!\s*@?")|\bAssembly\s*\.\s*(?:LoadFrom|LoadFile|UnsafeLoadFrom)\s*\(|\bAppDomain\b[^;\n]{0,120}\.\s*Load\s*\(|\bReflection\s*\.\s*Emit\b|\bCSharpCodeProvider\b|\bDynamicMethod\b|\bGetDelegateForFunctionPointer\b|\bVirtualAlloc(?:Ex)?\b|\bVirtualProtect\b|\bWriteProcessMemory\b|\bCreateRemoteThread\b
+message = 後から別のプログラムを読み込んで実行する処理があります（その中身は検査できません）
+
+[rule reflect-hidden]
+tag = REFLECT
+severity = Warning
+hint = "system.
+pattern = "System\.(?:IO|Diagnostics|Net|Reflection)(?:\.[A-Za-z]+)+[^"\n]{0,80}"|\bGetType\s*\(\s*"System\.
+message = ファイル操作などの機能を、名前の文字列で遠回しに呼び出しています（検査から見えにくくなる書き方）
+
+[rule com-script]
+tag = COM
+severity = Warning
+ignorecase = true
+hint = progid
+hint = clsid
+hint = wscript.shell
+hint = filesystemobject
+hint = shell.application
+hint = createobject
+pattern = \bGetTypeFromProgID\b|\bGetTypeFromCLSID\b|WScript\.Shell|Scripting\.FileSystemObject|Shell\.Application|\bCreateObject\s*\(
+message = Windows の別の仕組み（COM）を通して、ファイル操作やプログラムの起動ができる形です
+
+[rule base64]
+tag = B64
+severity = Caution
+hint = frombase64
+pattern = \bFromBase64String\b|\bFromBase64CharArray\b
+message = Base64 で埋め込んだデータを復元しています（アイコン画像のことが多いですが、コードのこともあります）
+
+[rule base64-blob]
+tag = B64BLOB
+severity = Info
+pattern = "[A-Za-z0-9+/]{400,}={0,2}"
+message = 長い Base64 のデータが埋め込まれています（アイコン画像のことが多い）
+
+[rule pinvoke]
+tag = PINVOKE
+severity = Caution
+hint = dllimport
+pattern = \bDllImport\b
+message = Windows の機能を直接呼ぶ宣言（DllImport）があります
+
+[rule pinvoke-danger]
+tag = NATIVE
+severity = Warning
+hint = extern
+pattern = \bextern\b[^;{]{0,160}\b(?:DeleteFile[AW]?|RemoveDirectory[AW]?|SHFileOperation[AW]?|MoveFileEx[AW]?|NtSetInformationFile|DeviceIoControl|RtlAdjustPrivilege|NtRaiseHardError|SetWindowsHookEx[AW]?|GetAsyncKeyState|(?:Nt|Zw)LoadDriver|RtlSetProcessIsCritical|SetFirmwareEnvironmentVariable(?:Ex)?[AW]?|NtSetSystemEnvironmentValue(?:Ex)?|CreateService[AW]?|AdjustTokenPrivileges)\s*\(
+message = Windows の機能で、ファイル削除、キー入力の監視、システムの深い部分の操作などを行う宣言があります
+
+[rule network]
+tag = NET
+severity = Caution
+hint = client
+hint = webrequest
+hint = socket
+hint = download
+hint = upload
+pattern = \bWebClient\b|\bHttpClient\b|\bHttpWebRequest\b|\bWebRequest\s*\.\s*Create\b|\bTcpClient\b|\bUdpClient\b|\bnew\s+Socket\s*\(|\bUnityWebRequest\b|\bDownload(?:File|Data|String)(?:Async|TaskAsync)?\b|\bUpload(?:File|Data|String|Values)(?:Async|TaskAsync)?\b
+message = インターネットと通信する処理があります
+
+[rule exfil-host]
+tag = EXFIL
+severity = Warning
+ignorecase = true
+hint = webhook
+hint = telegram
+hint = pastebin
+hint = .onion
+hint = ngrok
+hint = transfer.sh
+hint = anonfiles
+hint = iplogger
+hint = grabify
+pattern = discord(?:app)?\.com/api/webhooks|api\.telegram\.org/bot|pastebin\.com/raw|\.onion\b|ngrok\.|transfer\.sh|anonfiles|webhook\.site|iplogger|grabify
+message = 情報の送り先として悪用されることの多いアドレスがあります
+
+[rule steal]
+tag = STEAL
+severity = Warning
+ignorecase = true
+hint = leveldb
+hint = login data
+hint = user data
+hint = cookies
+hint = wallet
+hint = authcookie
+hint = discord
+hint = .ssh
+hint = id_rsa
+pattern = Local Storage[\\/]+leveldb|\bLogin Data\b|User Data[\\/]+Default|cookies\.sqlite|wallet\.dat|\bauthcookie_|discordcanary|[\\/]\.ssh[\\/]|\bid_rsa\b
+message = ブラウザや Discord などの保存データ（ログイン情報）を読む文字列があります
+
+[rule persist]
+tag = PERSIST
+severity = Warning
+ignorecase = true
+hint = currentversion
+hint = startup
+hint = registry
+pattern = CurrentVersion[\\/]+Run\b|Programs[\\/]+Startup|\bSpecialFolder\s*\.\s*Startup\b|\bRegistry\s*\.\s*(?:CurrentUser|LocalMachine|ClassesRoot|Users)\b[^;\n]{0,200}\b(?:SetValue|CreateSubKey|DeleteSubKey\w*|DeleteValue)\b|\bRegistry\s*\.\s*SetValue\b
+message = Windows の自動起動や設定（レジストリ）を書き換える処理があります
+
+[rule registry-read]
+tag = REGISTRY
+severity = Caution
+hint = win32
+hint = registry
+pattern = \bMicrosoft\s*\.\s*Win32\b|\bRegistry\s*\.\s*(?:CurrentUser|LocalMachine|ClassesRoot|GetValue)\b|\bRegistryKey\b
+message = Windows の設定（レジストリ）を扱っています（インストール済みソフトの場所を調べる用途が多い）
+
+[rule enum-tree]
+tag = ENUM
+severity = Info
+hint = alldirectories
+hint = directories
+hint = files
+hint = filesystem
+pattern = \bSearchOption\s*\.\s*AllDirectories\b|\b(?:Get|Enumerate)(?:Directories|Files|FileSystemEntries|FileSystemInfos)\s*\(
+message = フォルダの中身を一覧する処理があります
+
+[rule outside-project]
+tag = OUTSIDE
+severity = Caution
+hint = getfolderpath
+hint = specialfolder
+hint = environmentvariable
+hint = getpathroot
+hint = userprofile
+hint = appdata
+hint = %
+hint = :\
+hint = :/
+pattern = \bEnvironment\s*\.\s*GetFolderPath\b|\bSpecialFolder\b|\bGetEnvironmentVariable\b|\bExpandEnvironmentVariables\b|\bGetPathRoot\b|\bUSERPROFILE\b|\bAPPDATA\b|%[A-Za-z]{3,}%|"[A-Za-z]:[\\/][^"\n]{0,200}"
+message = プロジェクトの外（ユーザーフォルダやドライブ直下など）の場所を扱っています
+
+[rule auto-run]
+tag = AUTORUN
+severity = Info
+hint = initializeonload
+hint = didreloadscripts
+hint = assetpostprocessor
+hint = assetmodificationprocessor
+pattern = \bInitializeOnLoad(?:Method)?\b|\bDidReloadScripts\b|\bRuntimeInitializeOnLoadMethod\b|\bAssetPostprocessor\b|\bAssetModificationProcessor\b
+message = インポートした直後に、何も押さなくても自動で動く作りです
+
+[rule crypto]
+tag = CRYPTO
+severity = Info
+hint = aes
+hint = rijndael
+hint = cryptostream
+hint = createencryptor
+pattern = \bAes(?:Managed|CryptoServiceProvider|Cng)\b|\bAes\s*\.\s*Create\b|\bRijndaelManaged\b|\bCryptoStream\b|\bCreateEncryptor\b
+message = データを暗号化できる処理があります
+
+[rule exe-name]
+tag = EXENAME
+severity = Caution
+ignorecase = true
+hint = .exe
+hint = .bat
+hint = .cmd
+hint = .ps1
+hint = .vbs
+hint = .scr
+hint = .lnk
+pattern = \.(?:exe|bat|cmd|ps1|vbs|scr|lnk)"
+message = 実行ファイルの名前（.exe や .bat など）を扱っています
+
+[rule hide]
+tag = HIDE
+severity = Info
+hint = hidden
+hint = createnowindow
+hint = fileattributes
+pattern = \bFileAttributes\s*\.\s*(?:Hidden|System)\b|\bCreateNoWindow\b|\bProcessWindowStyle\s*\.\s*Hidden\b
+message = ファイルやウィンドウを見えなくする設定があります
+
+[rule alias]
+tag = ALIAS
+severity = Caution
+pattern = \busing\s+static\s+System\s*\.\s*(?:IO|Diagnostics|Environment)\b|\busing\s+\w+\s*=\s*System\s*\.\s*(?:IO\s*\.\s*(?:File|Directory|DirectoryInfo|FileInfo|DriveInfo)|Diagnostics\s*\.\s*Process|Environment)\b
+message = ファイル操作などの機能に別名を付けています（検査から見えにくくなる書き方）
+
+# ---- PC の深い部分（ディスクそのもの、ドライバー、起動領域）に触る形 ----
+# ここまで動かれると、Unity の中の検査では止められない。入口の形を、インポートの前に見つける。
+
+[rule raw-device]
+tag = RAWDISK
+severity = Warning
+ignorecase = true
+hint = physicaldrive
+hint = harddisk
+hint = globalroot
+hint = \\.\
+pattern = \\{2,4}[.?]\\{1,2}(?:PhysicalDrive|Harddisk\d|GLOBALROOT|Volume\{)|\\{2,4}\.\\{1,2}[A-Za-z]:(?![\\/A-Za-z0-9])|\bPhysicalDrive\d
+message = ディスクを、ファイル単位ではなく丸ごと直接開く指定があります
+
+[rule driver-install]
+tag = DRIVER
+severity = Warning
+ignorecase = true
+hint = loaddriver
+hint = kernel
+hint = filesys
+hint = file_system_driver
+hint = fltmc
+hint = pnputil
+hint = devcon
+pattern = \b(?:Nt|Zw)LoadDriver\b|\bSeLoadDriverPrivilege\b|\bSERVICE_KERNEL_DRIVER\b|\bSERVICE_FILE_SYSTEM_DRIVER\b|\btype=\s*(?:kernel|filesys)\b|\bfltmc(?:\.exe)?\b[^\n]{0,40}\bload\b|\bpnputil\b[^\n]{0,60}(?:add-driver|-i\s+-a)|\bdevcon\b[^\n]{0,60}\binstall\b
+message = Windows の中心部（カーネル）で動くドライバーを組み込む操作があります
+
+[rule driver-file-name]
+tag = DRIVERFILE
+severity = Caution
+ignorecase = true
+hint = .sys
+pattern = "[^"\n]{0,200}\.sys"
+message = ドライバーのファイルの名前（.sys）を扱っています
+
+[rule elevate]
+tag = ELEVATE
+severity = Warning
+ignorecase = true
+hint = runas
+hint = requireadministrator
+pattern = "runas"|-Verb\s+RunAs\b|\brequireAdministrator\b
+message = 管理者の権限を求めてプログラムを起動する形です（Windows の確認画面が出ます）
+
+[rule boot-area]
+tag = BOOT
+severity = Warning
+ignorecase = true
+hint = mountvol
+hint = \efi\
+hint = bootmgfw
+hint = bootmgr
+hint = winload
+hint = bcdedit
+hint = bcdboot
+hint = bootsect
+hint = firmwareenvironment
+hint = systemenvironmentvalue
+pattern = \bmountvol\b[^\n]{0,60}/s\b|\\{1,2}EFI\\{1,2}(?:Microsoft|Boot)\b|\bbootmgfw\b|\bbootmgr\b|\bwinload\.(?:efi|exe)\b|\bbcdedit\b|\bbcdboot\b|\bbootsect\b|\bSetFirmwareEnvironmentVariable(?:Ex)?[AW]?\b|\bNtSetSystemEnvironmentValue(?:Ex)?\b
+message = Windows の起動に使う領域（EFI やブートの設定）を扱う形です
+
+[mark letter-loop]
+tag = LETTERS
+hint = 'z'
+hint = 90
+hint = 91
+hint = 122
+hint = 123
+hint = 26
+hint = 0x5
+hint = 0x7
+hint = defghij
+hint = char
+pattern = \bfor\s*\(\s*(?:char|var|int|byte|ushort|uint)\s+\w+\s*=\s*(?:\(\s*\w+\s*\)\s*)?(?:'[A-Fa-f]'|6[5-9]|9[7-9]|0[xX]4[1-6]|0[xX]6[1-6])\s*;[^;\n]{0,80}(?:'[Zz]'|\b9[01]\b|\b12[23]\b|0[xX][57][AaBb]|\b26\b)|"[A-Za-z]{0,3}[Dd][Ee][Ff][Gg][Hh][Ii][Jj][Kk][Ll][Mm][Nn][Oo][Pp][Qq][Rr][Ss][Tt][Uu][Vv][Ww][Xx][Yy][Zz]"|\bRange\s*\(\s*(?:'[A-Fa-f]'|6[5-9]|9[7-9])\s*,\s*2\d\b|\(\s*char\s*\)\s*\(\s*(?:'[A-Fa-f]'|6[5-9]|9[7-9])\s*\+
+
+[mark root-join]
+tag = ROOTJOIN
+hint = :\
+hint = :/
+hint = separatorchar
+pattern = "[^"\n]{0,12}:(?:\\\\|/|\\)"|["']:["']\s*\+\s*(?:(?:System\s*\.\s*IO\s*\.\s*)?Path\s*\.\s*(?:Alt)?DirectorySeparatorChar|'(?:\\\\|/)')|\bVolumeSeparatorChar\b
+
+[mark user-root]
+tag = HOME
+hint = specialfolder
+hint = userprofile
+hint = homepath
+hint = homedrive
+hint = getpathroot
+hint = :\
+hint = :/
+hint = :"
+pattern = \bSpecialFolder\s*\.\s*(?:UserProfile|MyDocuments|Personal|Desktop|DesktopDirectory|MyPictures|MyVideos|MyMusic)\b|\bUSERPROFILE\b|\bHOMEPATH\b|\bHOMEDRIVE\b|\bGetPathRoot\b|"[A-Za-z]:(?:\\\\|/|\\)?"
+
+[mark enum-dirs]
+tag = ENUMDIRS
+hint = directories
+hint = filesystem
+hint = alldirectories
+pattern = \b(?:Get|Enumerate)(?:Directories|FileSystemEntries|FileSystemInfos)\s*\(|\bSearchOption\s*\.\s*AllDirectories\b
+
+[mark recursive-delete]
+tag = RDEL
+hint = delete
+pattern = \bDelete\s*\([^;\n]{0,200},\s*true\s*\)|\.\s*Delete\s*\(\s*true\s*\)|\bDeleteFileOrDirectory\s*\(
+
+[mark dynamic-type]
+tag = DYNTYPE
+hint = gettype
+pattern = \bGetType\s*\(\s*(?!\)|@?")
+
+[mark dynamic-member]
+tag = DYNMEMBER
+hint = getmethod
+hint = getmember
+hint = invokemember
+hint = getproperty
+hint = getfield
+pattern = \b(?:GetMethod|GetMember|InvokeMember|GetProperty|GetField)\s*\(\s*(?!@?"|nameof\b)
+
+[mark invoke]
+tag = INVOKE
+hint = invoke
+hint = value
+pattern = \.\s*(?:Dynamic)?Invoke\s*\(|\bInvokeMember\s*\(|\.\s*(?:Get|Set)Value\s*\(
+
+[mark decode]
+tag = DECODE
+hint = char
+hint = ^=
+hint = getstring
+hint = frombase64
+hint = reverse
+hint = decrypt
+hint = decompress
+hint = gzipstream
+hint = deflatestream
+pattern = \(\s*char\s*\)\s*\(|\^=|\b(?:Encoding\b[^;\n]{0,40}|UTF8|ASCII|Unicode|Default)\s*\.\s*GetString\s*\(|\bFromBase64|\bToCharArray\b|\bConvert\s*\.\s*ToChar\b|\bArray\s*\.\s*Reverse\b|\.\s*Reverse\s*\(\s*\)|\bDecrypt|\bDecompress|\bGZipStream\b|\bDeflateStream\b|\bCreateDecryptor\b
+
+[mark delete-name]
+tag = DELSTR
+hint = "delete
+hint = "removedirectory
+hint = "movetotrash
+pattern = "(?:Delete|DeleteFile|DeleteDirectory|RemoveDirectory|DeleteFileOrDirectory|DeleteAsset|MoveToTrash)"
+
+[mark reflect-method]
+tag = REFLMETHOD
+hint = getmethod
+hint = invokemember
+hint = getmember
+hint = createdelegate
+pattern = \bGetMethods?\s*\(|\bInvokeMember\s*\(|\bGetMember\s*\(|\bCreateDelegate\s*\(
+
+[mark raw-write]
+tag = RAWWRITE
+hint = fileaccess
+hint = writefile
+hint = generic_write
+hint = 0000000
+hint = deviceiocontrol
+hint = filemode
+hint = openwrite
+hint = writeallbytes
+pattern = \bFileAccess\s*\.\s*(?:Write|ReadWrite)\b|\bWriteFile(?:Ex)?\s*\(|\bGENERIC_WRITE\b|0x[4Cc]0000000\b|\bDeviceIoControl\b|\bFileMode\s*\.\s*(?:Create|Truncate|OpenOrCreate|Append)\b|\bOpenWrite\s*\(|\bWriteAllBytes\s*\(
+
+[binary DRIVES]
+severity = Warning
+exact = true
+what = PC のドライブを全部調べる機能の名前
+item = GetLogicalDrives
+item = DriveInfo
+item = GetDrives
+item = GetLogicalDriveStringsW
+item = GetLogicalDriveStringsA
+
+[binary DELETE]
+severity = Caution
+exact = true
+what = ファイルやフォルダを削除する機能の名前
+item = Delete
+item = DeleteFileOrDirectory
+item = DeleteFileW
+item = DeleteFileA
+item = RemoveDirectoryW
+item = RemoveDirectoryA
+item = SHFileOperationW
+
+[binary PROCESS]
+severity = Warning
+exact = true
+what = 外部のプログラムを起動する機能の名前
+item = ProcessStartInfo
+item = CreateProcessW
+item = CreateProcessA
+item = ShellExecuteW
+item = ShellExecuteA
+item = ShellExecuteExW
+item = WinExec
+
+[binary DYNLOAD]
+severity = Warning
+exact = true
+what = 後から別のプログラムを読み込んで実行する機能の名前
+item = UnsafeLoadFrom
+item = DynamicMethod
+item = AssemblyBuilder
+item = CSharpCodeProvider
+item = VirtualAllocEx
+item = WriteProcessMemory
+item = CreateRemoteThread
+
+[binary B64]
+severity = Caution
+exact = true
+what = Base64 で埋め込んだデータを戻す機能の名前
+item = FromBase64String
+
+[binary NET]
+severity = Caution
+exact = true
+what = インターネットと通信する機能の名前
+item = WebClient
+item = HttpClient
+item = HttpWebRequest
+item = TcpClient
+item = UnityWebRequest
+item = URLDownloadToFileW
+item = URLDownloadToFileA
+item = InternetOpenW
+item = InternetOpenA
+item = WinHttpOpen
+
+[binary REGISTRY]
+severity = Caution
+exact = true
+what = Windows の設定（レジストリ）を扱う機能の名前
+item = RegistryKey
+item = RegSetValueExW
+item = RegSetValueExA
+
+[binary AUTORUN]
+severity = Info
+exact = true
+what = インポート直後に自動で動く仕組みの名前
+item = InitializeOnLoadAttribute
+item = InitializeOnLoadMethodAttribute
+item = AssetPostprocessor
+item = DidReloadScripts
+
+[binary OBFUSCATE]
+severity = Warning
+exact = false
+what = 中身を読めなくする加工（難読化）の印
+item = ConfusedByAttribute
+item = DotfuscatorAttribute
+item = SmartAssembly.Attributes
+item = BabelObfuscatorAttribute
+item = ObfuscatedByGoliath
+item = YanoAttribute
+item = CryptoObfuscator
+item = NETGuard
+item = KoiVM
+
+[binary DESTROY]
+severity = Danger
+exact = false
+what = ファイルをまとめて消すコマンドの文字列
+item = rd /s
+item = rmdir /s
+item = del /s
+item = del /f
+item = del /q
+item = format c:
+item = vssadmin delete
+
+[binary SHELL]
+severity = Caution
+exact = false
+what = コマンドプロンプトや PowerShell などの名前の文字列
+item = cmd.exe
+item = powershell
+item = wscript
+item = mshta
+item = rundll32
+item = certutil
+
+[binary EXFIL]
+severity = Warning
+exact = false
+what = 情報の送り先として悪用されることの多いアドレス
+item = discord.com/api/webhooks
+item = discordapp.com/api/webhooks
+item = api.telegram.org
+item = pastebin.com/raw
+item = webhook.site
+
+[binary STEAL]
+severity = Warning
+exact = false
+what = ブラウザや Discord の保存データを読む文字列
+item = Local Storage\leveldb
+item = \Login Data
+item = cookies.sqlite
+item = wallet.dat
+
+
+[binary RAWDISK]
+severity = Warning
+exact = false
+what = ディスクを丸ごと直接開く指定
+item = \\.\PhysicalDrive
+item = \\.\Harddisk
+item = GLOBALROOT\Device\Harddisk
+
+[binary DRIVER]
+severity = Warning
+exact = false
+what = Windows のカーネルで動くドライバーを組み込む機能の名前
+item = NtLoadDriver
+item = ZwLoadDriver
+item = SeLoadDriverPrivilege
+
+[binary BOOT]
+severity = Warning
+exact = false
+what = Windows の起動に使う領域を扱う名前
+item = bootmgfw
+item = \EFI\Microsoft
+item = SetFirmwareEnvironmentVariable
+item = NtSetSystemEnvironmentValue
